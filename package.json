@@ -12,10 +12,10 @@
     "python",
     "repl"
   ],
-  "homepage": "https://github.com/blackzeshi/pi-monty-sandbox#readme",
+  "homepage": "https://github.com/zeshi09/pi-monty-sandbox#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/blackzeshi/pi-monty-sandbox.git"
+    "url": "git+https://github.com/zeshi09/pi-monty-sandbox.git"
   },
   "files": [
     "extensions",
