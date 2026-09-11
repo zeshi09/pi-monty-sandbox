@@ -44,6 +44,7 @@ pi -e npm:pi-monty-sandbox
 | Algorithmic reasoning & logic verification | `python_sandbox` | Safe scratchpad, stateful across multi-turn prompts |
 | JSON / String parsing & transformations | `python_sandbox` | Instant in-memory data processing |
 | Regex testing & text manipulation | `python_sandbox` | Isolated, no risk of runaway processes |
+| Async logic verification (`asyncio.run`, `gather`) | `python_sandbox` | Built-in async coroutine support |
 | Scripts requiring external packages (`numpy`, `pandas`, `requests`) | `bash` | Monty sandbox has no pip package access |
 | Workspace file edits / Git operations | `bash` | Monty sandbox has no host filesystem access |
 | Network requests / API scraping | `bash` | Monty sandbox has no network access |
@@ -53,9 +54,9 @@ pi -e npm:pi-monty-sandbox
 Monty is a custom, memory-safe Python interpreter written in Rust. It supports Python core syntax with the following subset:
 
 - **Supported Standard Library Modules**:
-  `math`, `re`, `json`, `itertools`, `collections` (`deque`, `Counter`, `defaultdict`, `namedtuple`), `dataclasses`, `datetime`, `functools` (`reduce`, `partial`), `base64`, `binascii`, `sys`, `typing`.
+  `math`, `re`, `json`, `itertools`, `collections` (`deque`, `Counter`, `defaultdict`, `namedtuple`), `dataclasses` (`@dataclass`), `datetime`, `functools` (`reduce`, `partial`), `pathlib`, `asyncio` (`run`, `gather`), `base64`, `binascii`, `os` (path functions), `sys`, `typing`, `unicodedata`.
 - **Unsupported Modules**:
-  `random`, `time`, `string`, `csv`, `copy`, `heapq`, `hashlib`, `uuid`, `io`, `urllib` (use `bash` if needed).
+  `random`, `time`, `string`, `csv`, `copy`, `heapq`, `hashlib`, `uuid`, `io`, `urllib`, `enum` (use `bash` if needed).
 - **Unsupported Syntax**:
   No class inheritance (`class A(B)`), no method decorators (`@property`, `@classmethod`), no generators (`yield`), no `del` keyword (use `.pop()`).
 
@@ -66,7 +67,7 @@ Monty is a custom, memory-safe Python interpreter written in Rust. It supports P
 | Parameter | Type | Description | Default |
 |---|---|---|---|
 | `code` | `string` | Pure Python code snippet to execute | *Required* |
-| `timeout_ms` | `integer` | Execution timeout in milliseconds | `5000` |
+| `timeout_ms` | `integer` | Execution timeout in milliseconds (max `30000`) | `5000` |
 | `reset_session` | `boolean` | Clear variables and start a fresh REPL session | `false` |
 
 ### Commands

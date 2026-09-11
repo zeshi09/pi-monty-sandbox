@@ -1,6 +1,6 @@
 {
   "name": "pi-monty-sandbox",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Safe Python execution sandbox for Pi coding agent powered by Pydantic Monty (Rust VM)",
   "type": "module",
   "license": "MIT",
@@ -16,6 +16,10 @@
   "repository": {
     "type": "git",
     "url": "git+https://github.com/zeshi09/pi-monty-sandbox.git"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types test/test-sandbox.ts"
   },
   "files": [
     "extensions",
