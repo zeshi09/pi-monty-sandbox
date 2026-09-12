@@ -63,6 +63,7 @@ pi-monty-sandbox/
 ### Этап 2. Настройка `package.json` и зависимостей
 
 В `package.json` необходимо:
+
 1. Задать `"type": "module"`.
 2. Указать `keywords: ["pi-package", "pi-coding-agent", ...]` для каталога [pi.dev/packages](https://pi.dev/packages).
 3. Добавить манифест `"pi"` с точкой входа и метаданными карточки превью.
@@ -140,6 +141,7 @@ pi-monty-sandbox/
 ### Этап 3. Реализация расширения (`extensions/monty-sandbox.ts`)
 
 В коде реализованы:
+
 * Ленивая инициализация пула `Monty` с защитой от запуска ресурсов во время импорта.
 * Корректный перехват `session_shutdown` для очистки пула и завершения воркеров.
 * Настройки `promptSnippet` и `promptGuidelines` согласно руководству [pi.dev/docs/latest/extensions](https://pi.dev/docs/latest/extensions).
@@ -426,9 +428,11 @@ npm install
 
 > **Тестирование с локальным репозиторием Monty:**
 > Для работы с локальной версией из `/home/blackzeshi/Git/monty/crates/monty-js`:
+>
 > ```bash
 > npm link /home/blackzeshi/Git/monty/crates/monty-js
 > ```
+>
 > Перед публикацией верните npm-зависимость: `npm install @pydantic/monty@^0.0.23`.
 
 #### 4.2. Быстрое тестирование без установки (`-e`)
@@ -470,25 +474,31 @@ pi install /home/blackzeshi/Code/TS/pi-monty-sandbox -l --approve
    Укажите описание песочницы, примеры использования, список параметров инструмента и скриншот/демо.
 2. **Медиа-превью для каталога [pi.dev/packages](https://pi.dev/packages)**:
    В каталоге карточка пакета отображает превью. Добавьте ссылку на демонстрационное изображение или видео в манифест `pi` в `package.json`:
+
    ```json
    "pi": {
      "extensions": ["./extensions/monty-sandbox.ts"],
      "image": "https://raw.githubusercontent.com/username/pi-monty-sandbox/main/assets/preview.png"
    }
    ```
+
 3. **Проверка содержимого пакета перед отправкой**:
+
    ```bash
    npm pack --dry-run
    ```
+
    Убедитесь, что в пакет входят только:
    * `extensions/monty-sandbox.ts`
    * `package.json`
    * `README.md`
 4. **Публикация в npm Registry**:
+
    ```bash
    npm login
    npm publish --access public
    ```
+
    После публикации бот каталога `pi.dev` автоматически обнаружит пакет по ключевому слову `pi-package` и добавит его в листинг [pi.dev/packages](https://pi.dev/packages).
 
 ---
@@ -498,14 +508,54 @@ pi install /home/blackzeshi/Code/TS/pi-monty-sandbox -l --approve
 После публикации в npm любой пользователь Pi сможет установить инструмент штатными командами:
 
 * **Глобально для всех проектов**:
+
   ```bash
   pi install npm:pi-monty-sandbox
   ```
+
 * **Только в рамках конкретного проекта**:
+
   ```bash
   pi install npm:pi-monty-sandbox -l
   ```
+
 * **Запуск разово без установки**:
+
   ```bash
   pi -e npm:pi-monty-sandbox
   ```
+
+---
+
+## Этап 7. Read-only bridge (v0.2.0)
+
+**Цель**: опциональный мост read-only тулов pi (`read`/`grep`/`find`/`ls`) в песочницу как Python-функции — модель может зациклить/отфильтровать/агрегировать их в одном сниппете, не тратя model round-trip на каждый вызов. Промежуточные данные не попадают в контекст модели — только то, что код `print()`-ит.
+
+**Проверенные предпосылки** (spike `spike-bridge.mjs`, monty 0.0.23):
+
+* `externalLookup` в `feedRun` — host-функции вызываются из кода во время исполнения; kwargs приходят в JS последним аргументом как plain-object, positional — по порядку; топ-левел `await` и `asyncio.gather` работают.
+* Host-ошибка доезжает до Python как ловимый `Exception` с сообщением.
+* `MountDir({ mode: "read-only" })`: `open()`/`os.listdir` работают, запись бросает `MontyRuntimeError`; pathlib-сабсет monty ограничен (`Path.rglob` нет).
+* Тайп-чек (`ty`) не знает про имена из `externalLookup` — типы аргументов бриджа проверяются только в рантайме (stub-типизация — отдельная фича на будущее).
+
+**Дизайн**:
+
+* Только read-only: `read`/`grep`/`find`/`ls` — те же тулзы, что агент и так вызывает напрямую с host-привилегиями; attack surface не расширяется. `bash`/`edit`/`write`/сеть не бриджатся никогда.
+* Opt-in через env-переменные (у pi-расширений нет декларативной конфигурации):
+  * `PI_MONTY_BRIDGE=1` — мост тулов `read`/`grep`/`find`/`ls`;
+  * `PI_MONTY_MOUNT_WORKSPACE=1` — read-only маунт воркспейса в `/workspace` (независимый флаг).
+* `wrapPiTool(tool, { signal, onCall })`: positional-аргументы маппятся по схеме тула, trailing plain-object — kwargs; конфликт «дважды один аргумент» — ошибка; результат — склейка text-блоков content; host-ошибка → `Error("<name>() failed: ...")`; каждый вызов логируется `[bridge] <name>(...)` в стримящий stdout.
+* Дефолтный `timeout_ms` при включённом бридже — 15000 (латентность host-тулов идёт в wall-clock `feedRun`).
+* Описание тулзы и promptGuidelines дополняются сигнатурами бридж-тулов и паттерном `await read(...)` только когда флаг включён.
+* Python-дики приходят в JS как `Map`, kwargs — как plain `Object`: различаем по `constructor === Object`.
+
+**Чеклист**:
+
+* [x] Spike: `externalLookup`, kwargs-конвенция, реальные pi-тулы, MountDir.
+* [x] `wrapPiTool` + `createBridgeTools(cwd)` + env-флаги в `extensions/monty-sandbox.ts`.
+* [x] Observability: `[bridge]`-строки в stdout-стрим, счётчик вызовов в `details`.
+* [x] Кэшированный read-only маунт `/workspace`, закрытие в `session_shutdown`.
+* [x] Условные description/promptGuidelines + дефолт таймаута 15000 при бридже.
+* [x] Тесты `wrapPiTool` (positional/kwargs/конфликты/ошибки/логирование) в `test/test-sandbox.ts`.
+* [x] README: секция конфигурации, обновлённая таблица «When to Use», security-заметка.
+* [x] Версия 0.2.0, `npm run typecheck` + тесты зелёные.
