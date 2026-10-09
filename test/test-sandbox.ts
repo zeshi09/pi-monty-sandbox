@@ -57,6 +57,89 @@ async function runTests() {
     throw new Error("formatResult(Set) failed");
   if (formatResult(new Set()) !== "set()")
     throw new Error("formatResult(empty Set) failed");
+  // Monty 1.1.0 type markers
+  const marker = (t: string, extra: Record<string, unknown> = {}) => ({
+    __monty_type__: t,
+    ...extra,
+  });
+  const markerCases: Array<[unknown, string]> = [
+    [marker("Complex", { real: 1, imag: 2 }), "(1+2j)"],
+    [marker("Complex", { real: 0, imag: 5 }), "5j"],
+    [marker("Complex", { real: 0, imag: -5 }), "-5j"],
+    [marker("Complex", { real: 5, imag: 0 }), "(5+0j)"],
+    [marker("Ellipsis"), "..."],
+    [marker("NotImplemented"), "NotImplemented"],
+    [
+      marker("Date", { year: 2026, month: 10, day: 9 }),
+      "datetime.date(2026, 10, 9)",
+    ],
+    [
+      marker("DateTime", {
+        year: 2026,
+        month: 10,
+        day: 9,
+        hour: 12,
+        minute: 30,
+        second: 45,
+        microsecond: 0,
+      }),
+      "datetime.datetime(2026, 10, 9, 12, 30, 45)",
+    ],
+    [
+      marker("DateTime", {
+        year: 2026,
+        month: 10,
+        day: 9,
+        hour: 12,
+        minute: 30,
+        second: 45,
+        microsecond: 123456,
+        offsetSeconds: 0,
+      }),
+      "datetime.datetime(2026, 10, 9, 12, 30, 45, 123456, tzinfo=timezone.utc)",
+    ],
+    [marker("Time", { hour: 12, minute: 30 }), "datetime.time(12, 30)"],
+    [
+      marker("TimeDelta", { days: 0, seconds: 0, microseconds: 0 }),
+      "datetime.timedelta(0)",
+    ],
+    [
+      marker("TimeDelta", { days: 0, seconds: 5, microseconds: 0 }),
+      "datetime.timedelta(seconds=5)",
+    ],
+    [
+      marker("TimeDelta", { days: 1, seconds: 0, microseconds: 3 }),
+      "datetime.timedelta(days=1, microseconds=3)",
+    ],
+    [marker("TimeZone", { offsetSeconds: 0 }), "datetime.timezone.utc"],
+    [
+      marker("TimeZone", { offsetSeconds: 3600, name: "CET" }),
+      'datetime.timezone(timedelta(seconds=3600), "CET")',
+    ],
+    [
+      marker("Exception", { excType: "ValueError", message: "boom" }),
+      'ValueError("boom")',
+    ],
+    [marker("Type", { value: "int" }), "<class 'int'>"],
+    [
+      marker("Type", { classType: { name: "Point" } }),
+      "<class 'Point'>",
+    ],
+    [marker("BuiltinFunction", { value: "len" }), "<built-in function len>"],
+    [
+      marker("FileHandle", { path: "/a.txt", mode: "r" }),
+      "<file '/a.txt' mode='r'>",
+    ],
+    [marker("FutureKind"), "<FutureKind>"],
+  ];
+  for (const [input, expected] of markerCases) {
+    const actual = formatResult(input);
+    if (actual !== expected) {
+      throw new Error(
+        `formatResult marker failed: expected ${expected}, got ${actual}`,
+      );
+    }
+  }
   console.log("✓ formatResult unit tests passed.");
 
   console.log("\n=== 2. Initializing Extension ===");
@@ -295,6 +378,21 @@ async function runTests() {
       throw new Error("Missing Monty hint for del statement!");
     }
   }
+  try {
+    await registeredTool.execute(
+      "call-hint-3",
+      { code: "import hashlib" },
+      undefined,
+      undefined,
+      mockContext,
+    );
+    throw new Error("import hashlib should fail!");
+  } catch (err: any) {
+    console.log("Import hint caught:", err.message);
+    if (!err.message.includes("Supported stdlib includes random")) {
+      throw new Error("Missing Monty hint for unsupported stdlib module!");
+    }
+  }
   console.log("✓ Monty actionable hints passed.");
 
   console.log("\n=== 11. Testing /pyreset Command & Reset Session ===");
@@ -304,14 +402,150 @@ async function runTests() {
   }
   console.log("✓ /pyreset command passed.");
 
-  console.log("\n=== 12. Testing Session Shutdown Cleanup ===");
+  console.log(
+    "\n=== 12. Testing stdlib random/time/copy + complex/asyncio (Monty 1.1.0) ===",
+  );
+
+  // 12a. random: детерминизм между свежими сессиями (без хардкода чисел MT19937)
+  const randSnippet =
+    "import random\nrandom.seed(42)\n[random.randint(1, 100) for _ in range(3)]";
+  const resRand1 = await registeredTool.execute(
+    "call-rand-1",
+    { code: randSnippet, reset_session: true },
+    undefined,
+    undefined,
+    mockContext,
+  );
+  const resRand2 = await registeredTool.execute(
+    "call-rand-2",
+    { code: randSnippet, reset_session: true },
+    undefined,
+    undefined,
+    mockContext,
+  );
+  const textRand1 = getText(resRand1);
+  const textRand2 = getText(resRand2);
+  console.log("Result random:", textRand1);
+  const randMatch = textRand1.match(/--> \[(\d+), (\d+), (\d+)\]/);
+  if (!randMatch) throw new Error(`random list format failed: ${textRand1}`);
+  for (let i = 1; i <= 3; i++) {
+    const v = Number(randMatch[i]);
+    if (v < 1 || v > 100) throw new Error(`random out of range: ${v}`);
+  }
+  if (textRand1 !== textRand2) {
+    throw new Error(`random not deterministic: ${textRand1} vs ${textRand2}`);
+  }
+  console.log("✓ random determinism passed.");
+
+  // 12b. random: re-seed внутри сессии
+  const resReseed = await registeredTool.execute(
+    "call-rand-reseed",
+    {
+      code:
+        "import random\nrandom.seed(7)\na = [random.random() for _ in range(3)]\n" +
+        "random.seed(7)\nb = [random.random() for _ in range(3)]\na == b",
+    },
+    undefined,
+    undefined,
+    mockContext,
+  );
+  const textReseed = getText(resReseed);
+  if (!textReseed.includes("--> True")) {
+    throw new Error(`random re-seed failed: ${textReseed}`);
+  }
+  console.log("✓ random re-seed passed.");
+
+  // 12c. time: часы, сон, strftime/strptime
+  const resTime = await registeredTool.execute(
+    "call-time",
+    {
+      code:
+        "import time\n" +
+        "t = time.time()\nm = time.monotonic()\ntime.sleep(0.01)\n" +
+        '(t > 0, m > 0, time.strftime("%H:%M:%S", time.strptime("12:30:45", "%H:%M:%S")) == "12:30:45")',
+    },
+    undefined,
+    undefined,
+    mockContext,
+  );
+  const textTime = getText(resTime);
+  console.log("Result time:", textTime);
+  if (!textTime.includes("(True, True, True)")) {
+    throw new Error(`time module failed: ${textTime}`);
+  }
+  console.log("✓ time module passed.");
+
+  // 12d. copy: deepcopy-изоляция
+  const resCopy = await registeredTool.execute(
+    "call-copy",
+    {
+      code:
+        "import copy\nmatrix = [[1, 2], [3, 4]]\nclone = copy.deepcopy(matrix)\nclone[1][0] = 99\nmatrix[1][0] == 3",
+    },
+    undefined,
+    undefined,
+    mockContext,
+  );
+  const textCopy = getText(resCopy);
+  if (!textCopy.includes("--> True")) {
+    throw new Error(`copy.deepcopy failed: ${textCopy}`);
+  }
+  console.log("✓ copy.deepcopy passed.");
+
+  // 12e. complex + Ellipsis repr
+  const resComplex = await registeredTool.execute(
+    "call-complex",
+    { code: "1 + 2j" },
+    undefined,
+    undefined,
+    mockContext,
+  );
+  const textComplex = getText(resComplex);
+  console.log("Result complex:", textComplex);
+  if (!textComplex.includes("--> (1+2j)")) {
+    throw new Error(`complex repr failed: ${textComplex}`);
+  }
+  const resEllipsis = await registeredTool.execute(
+    "call-ellipsis",
+    { code: "..." },
+    undefined,
+    undefined,
+    mockContext,
+  );
+  const textEllipsis = getText(resEllipsis);
+  if (!textEllipsis.includes("--> ...")) {
+    throw new Error(`Ellipsis repr failed: ${textEllipsis}`);
+  }
+  console.log("✓ complex/Ellipsis repr passed.");
+
+  // 12f. asyncio.sleep
+  const resAsync = await registeredTool.execute(
+    "call-async-sleep",
+    {
+      code:
+        "import asyncio\n" +
+        'async def main():\n    await asyncio.sleep(0.01)\n    return "slept"\n' +
+        "asyncio.run(main())",
+    },
+    undefined,
+    undefined,
+    mockContext,
+  );
+  const textAsync = getText(resAsync);
+  console.log("Result asyncio:", textAsync);
+  if (!textAsync.includes('--> "slept"')) {
+    throw new Error(`asyncio.sleep failed: ${textAsync}`);
+  }
+  console.log("✓ asyncio.sleep passed.");
+
+  console.log("\n=== 13. Testing Session Shutdown Cleanup ===");
   if (shutdownHandler) {
     await shutdownHandler();
     console.log("Session shutdown cleanup executed successfully.");
   }
 
   console.log(
-    "\n=== 13. Testing Bridge Unit Tests (wrapPiTool / describeBridgeCall / envFlag) ===",
+    "\n=== 14. Testing Bridge Unit Tests (wrapPiTool / describeBridgeCall / envFlag) ===",
   );
 
   // envFlag
@@ -434,7 +668,7 @@ async function runTests() {
   console.log("✓ wrapPiTool passed.");
 
   console.log(
-    "\n=== 14. Testing Bridge E2E (real pi tools inside sandbox) ===",
+    "\n=== 15. Testing Bridge E2E (real pi tools inside sandbox) ===",
   );
   // Второй инстанс расширения с включёнными флагами (флаги читаются при регистрации)
   process.env.PI_MONTY_BRIDGE = "1";
@@ -458,9 +692,9 @@ async function runTests() {
     throw new Error("bridge docs missing from description");
   if (!desc2.includes("Mutating host access"))
     throw new Error("description point 4 not adapted for bridge");
-  if (registeredTool2.promptGuidelines.length !== 7) {
+  if (registeredTool2.promptGuidelines.length !== 8) {
     throw new Error(
-      `expected 7 guidelines with bridge on, got ${registeredTool2.promptGuidelines.length}`,
+      `expected 8 guidelines with bridge on, got ${registeredTool2.promptGuidelines.length}`,
     );
   }
   console.log("✓ bridge description/guidelines passed.");
@@ -512,11 +746,35 @@ async function runTests() {
     throw new Error("/workspace write not denied");
   console.log("✓ workspace mount e2e passed.");
 
+  // Type-check со стабами: random/time + бридж в одном сниппете без typing-диагностик
+  const resTyping = await registeredTool2.execute(
+    "bridge-e2e-3",
+    {
+      code:
+        "import random\nimport time\n" +
+        'doc = await read("README.md")\n' +
+        "random.seed(1)\n" +
+        "(len(doc) > 0, random.randint(1, 10) >= 1)",
+    },
+    undefined,
+    undefined,
+    mockContext,
+  );
+  const textTyping = getText(resTyping);
+  console.log(textTyping.split("\n").slice(-3).join("\n"));
+  if (textTyping.includes("Python Typing Diagnostic")) {
+    throw new Error(`typing diagnostics on stdlib+bridge: ${textTyping}`);
+  }
+  if (!textTyping.includes("(True, True)")) {
+    throw new Error(`stdlib+bridge e2e failed: ${textTyping}`);
+  }
+  console.log("✓ stdlib+bridge typing e2e passed.");
+
   const shutdown2: Array<() => Promise<void>> = shutdownHandlers2;
   if (shutdown2.length > 0) await shutdown2[0]();
   console.log("✓ bridge shutdown cleanup passed.");
 
-  console.log("\n🎉 ALL 14 TEST SUITES PASSED SUCCESSFULLY!");
+  console.log("\n🎉 ALL 15 TEST SUITES PASSED SUCCESSFULLY!");
 }
 
 runTests().catch((err) => {

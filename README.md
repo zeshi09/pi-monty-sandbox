@@ -10,7 +10,7 @@ Available on the [Pi Package Catalog](https://pi.dev/packages).
 - **Stateful REPL**: Variables, functions, and imports persist across tool calls within a session.
 - **Sub-millisecond Speed**: Near-instant cold start (~5ms) compared to seconds for Docker or micro-VMs.
 - **Self-Healing Guidance**: Clear actionable hints when code exceeds sandbox capabilities, steering the LLM to the right solution.
-- **Resource Limits**: Configurable execution timeouts and memory limits enforced inside the Rust VM.
+- **Resource Limits**: Configurable execution timeouts and memory limits enforced inside the Rust VM (128 MB memory cap, per-call execution backstop, session budgets for cumulative sleep time and host-call suspensions).
 - **Type Checking**: Automatic syntax and type checking diagnostics via Monty (`ty`).
 - **Live Output Streaming**: Captures `print()` stdout/stderr and streams it to the Pi TUI.
 - **Custom TUI Rendering**: Styled execution headers, progress indicators, and traceback rendering.
@@ -56,11 +56,25 @@ pi -e npm:pi-monty-sandbox
 Monty is a custom, memory-safe Python interpreter written in Rust. It supports Python core syntax with the following subset:
 
 - **Supported Standard Library Modules**:
-  `math`, `re`, `json`, `itertools`, `collections` (`deque`, `Counter`, `defaultdict`, `namedtuple`), `dataclasses` (`@dataclass`), `datetime`, `functools` (`reduce`, `partial`), `pathlib`, `asyncio` (`run`, `gather`), `base64`, `binascii`, `os` (path functions), `sys`, `typing`, `unicodedata`.
+  `math`, `re`, `json`, `itertools` (all but `tee`), `collections` (`deque`, `Counter`, `defaultdict`, `namedtuple`), `dataclasses` (`@dataclass`), `datetime`, `functools` (`reduce`, `partial`), `pathlib`, `asyncio` (`run`, `gather`, `sleep`), `base64`, `binascii`, `os` (path functions), `sys`, `typing`, `unicodedata`, `random` (MT19937: `seed`, `randint`, `choice`, `sample`, `shuffle`, distributions), `time` (`time`, `monotonic`, `sleep`, `strftime`, `strptime`, `gmtime`, ...), `copy` (`copy`, `deepcopy`).
+  Native values include complex numbers (`1 + 2j`) and `Ellipsis`; results render in Python style (`(1+2j)`, `datetime.datetime(...)`, `datetime.timedelta(...)`).
 - **Unsupported Modules**:
-  `random`, `time`, `string`, `csv`, `copy`, `heapq`, `hashlib`, `uuid`, `io`, `urllib`, `enum` (use `bash` if needed).
+  `string`, `csv`, `heapq`, `hashlib`, `uuid`, `io`, `urllib`, `enum` (use `bash` if needed).
 - **Unsupported Syntax**:
   No class inheritance (`class A(B)`), no method decorators (`@property`, `@classmethod`), no generators (`yield`), no `del` keyword (use `.pop()`).
+- **Sleeps are capped**:
+  A single `time.sleep()` / `asyncio.sleep()` blocks for at most 5 seconds and then returns early (`time.sleep(10)` resumes after ~5 s). Use `bash` for real waits. `time.struct_time` is not available as a module name (the conversion functions still work).
+
+Randomness and complex numbers:
+
+```python
+import random
+random.seed(42)                       # deterministic across runs
+rolls = [random.randint(1, 6) for _ in range(10)]
+
+z = (1 + 2j) * (3 - 1j)
+print(z)                              # --> (5+5j)
+```
 
 ## Configuration
 

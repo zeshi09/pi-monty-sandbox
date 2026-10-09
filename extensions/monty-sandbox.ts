@@ -34,6 +34,29 @@ export class SandboxUserAbortError extends Error {
   }
 }
 
+/** CPython-repr-подобный хвост часов: H, M[, S[, us]] — до последнего ненулевого. */
+function fmtClockTail(
+  hour: number,
+  minute: number,
+  second = 0,
+  microsecond = 0,
+): string {
+  const parts = [String(hour), String(minute)];
+  if (second !== 0 || microsecond !== 0) {
+    parts.push(String(second));
+    if (microsecond !== 0) parts.push(String(microsecond));
+  }
+  return parts.join(", ");
+}
+
+/** ", tzinfo=..." — только если смещение присутствует. */
+function fmtTzInfo(offsetSeconds?: number, name?: string): string {
+  if (offsetSeconds === undefined) return "";
+  if (offsetSeconds === 0 && !name) return ", tzinfo=timezone.utc";
+  const n = name ? `, ${JSON.stringify(name)}` : "";
+  return `, tzinfo=timezone(timedelta(seconds=${offsetSeconds})${n})`;
+}
+
 /**
  * Custom serializer for Monty Python values.
  * In Monty:
@@ -76,6 +99,62 @@ export function formatResult(val: unknown): string {
   }
   if (typeof val === "object") {
     const obj = val as any;
+    // Маркеры типов Monty 1.1.0 ({ __monty_type__: ... }) — раньше generic-веток:
+    // маркеры сами приходят plain-объектами и иначе провалятся в JSON.stringify.
+    switch (obj.__monty_type__) {
+      case "Complex": {
+        const real = obj.real ?? 0;
+        const imag = obj.imag ?? 0;
+        if (real === 0) return `${imag}j`;
+        return `(${real}${imag >= 0 ? "+" : ""}${imag}j)`;
+      }
+      case "Ellipsis":
+        return "...";
+      case "NotImplemented":
+        return "NotImplemented";
+      case "Date":
+        return `datetime.date(${obj.year}, ${obj.month}, ${obj.day})`;
+      case "DateTime":
+        return (
+          `datetime.datetime(${obj.year}, ${obj.month}, ${obj.day}, ` +
+          `${fmtClockTail(obj.hour, obj.minute, obj.second, obj.microsecond)}` +
+          `${fmtTzInfo(obj.offsetSeconds, obj.timezoneName)})`
+        );
+      case "Time":
+        return (
+          `datetime.time(${fmtClockTail(obj.hour, obj.minute, obj.second, obj.microsecond)}` +
+          `${fmtTzInfo(obj.offsetSeconds, obj.timezoneName)})`
+        );
+      case "TimeDelta": {
+        const fields: Array<[string, number]> = [
+          ["days", obj.days ?? 0],
+          ["seconds", obj.seconds ?? 0],
+          ["microseconds", obj.microseconds ?? 0],
+        ];
+        const shown = fields.filter(([, v]) => v !== 0);
+        return shown.length === 0
+          ? "datetime.timedelta(0)"
+          : `datetime.timedelta(${shown.map(([k, v]) => `${k}=${v}`).join(", ")})`;
+      }
+      case "TimeZone": {
+        const off = obj.offsetSeconds ?? 0;
+        if (off === 0 && !obj.name) return "datetime.timezone.utc";
+        const n = obj.name ? `, ${JSON.stringify(obj.name)}` : "";
+        return `datetime.timezone(timedelta(seconds=${off})${n})`;
+      }
+      case "Exception":
+        return `${obj.excType}(${JSON.stringify(obj.message ?? "")})`;
+      case "Type":
+        return `<class '${obj.value ?? obj.classType?.name ?? "?"}'>`;
+      case "BuiltinFunction":
+        return `<built-in function ${obj.value}>`;
+      case "FileHandle":
+        return `<file '${obj.path}' mode='${obj.mode}'>`;
+      case undefined:
+        break; // не маркер — generic-ветки ниже (dataclass/классы/JSON)
+      default:
+        return `<${String(obj.__monty_type__)}>`; // неизвестный маркер будущих версий
+    }
     if (obj.isDataclass && obj.name && obj.attributes) {
       const attrs = Object.entries(obj.attributes)
         .map(([k, v]) => `${k}=${formatResult(v)}`)
@@ -370,7 +449,13 @@ export default function montySandboxExtension(pi: ExtensionAPI) {
           : {}),
         limits: {
           maxMemory: 128 * 1024 * 1024, // 128 МБ RAM
-          maxDurationSecs: 300, // 300 сек суммарный потолок сессии (защита от утечек)
+          maxFeedDurationSecs: 35, // D2: backstop на один feed (≈ один вызов тула)
+          maxTotalSleepSecs: 300, // D3: суммарный бюджет сна на сессию
+          maxSuspensions: 100_000, // D4: бюджет host-вызовов (бридж) + сонов на checkout
+        },
+        osPolicy: {
+          sleep: "system",
+          sleepSystemMax: 5, // D5: один sleep — не дольше 5 с (дальше ранний возврат)
         },
       });
     }
@@ -428,26 +513,30 @@ export default function montySandboxExtension(pi: ExtensionAPI) {
       "Variables, functions, dataclasses, and imports persist across calls in the current session (stateful REPL). " +
       "USE THIS TOOL FOR: mathematical calculations, combinatorial reasoning, algorithmic problem solving, " +
       "data parsing/formatting (JSON, strings), regex testing, and async logic verification (asyncio.run / gather). " +
-      "SUPPORTED STDLIB: math, re, json, itertools, collections (deque, Counter, defaultdict, namedtuple), " +
-      "dataclasses (@dataclass), datetime, functools (reduce, partial), pathlib, asyncio (run, gather), " +
-      "base64, binascii, os (path operations), sys, typing, unicodedata. " +
+      "SUPPORTED STDLIB: math, re, json, itertools (all but tee), collections (deque, Counter, defaultdict, namedtuple), " +
+      "dataclasses (@dataclass), datetime, functools (reduce, partial), pathlib, asyncio (run, gather, sleep), " +
+      "base64, binascii, os (path operations), sys, typing, unicodedata, random (seed, randint, choice, sample, shuffle, " +
+      "distributions), time (time, monotonic, sleep, strftime, strptime), copy (copy, deepcopy). " +
+      "Native values include complex numbers (1+2j) and Ellipsis. " +
       bridgeDocs +
       "DO NOT USE THIS TOOL (USE 'bash' INSTEAD) FOR: " +
       "1) Third-party packages (numpy, pandas, requests, matplotlib, etc.). " +
-      "2) Unsupported stdlib modules: random, time, csv, copy, heapq, hashlib, uuid, io, urllib, enum. " +
+      "2) Unsupported stdlib modules: csv, string, heapq, hashlib, uuid, io, urllib, enum. " +
       "3) Unsupported Python syntax: class inheritance (class Child(Parent)), method decorators (@property, @classmethod), " +
       "generators ('yield'), 'match/case', or 'del' statement (use dict.pop() instead). " +
+      "4) Long waits: a single time.sleep()/asyncio.sleep() is capped at 5 s and returns early; use bash 'sleep' for real waits. " +
       (bridgeEnabled
-        ? "4) Mutating host access (bash/edit/write) or network access."
-        : "4) Host filesystem or network access."),
+        ? "5) Mutating host access (bash/edit/write) or network access."
+        : "5) Host filesystem or network access."),
     promptSnippet:
-      "Execute pure Python in a sub-millisecond isolated Rust sandbox (math, algorithms, regex, json, dataclasses, asyncio)",
+      "Execute pure Python in a sub-millisecond isolated Rust sandbox (math, algorithms, regex, json, dataclasses, random, time, copy, asyncio)",
     promptGuidelines: [
       "Use python_sandbox as your instant scratchpad for mathematical calculations, combinatorial reasoning, string processing, and regex testing instead of mental calculations.",
       "Use python_sandbox instead of bash when executing pure Python algorithms without external dependencies (sub-millisecond execution, zero side effects, stateful REPL).",
       "Use python_sandbox for asyncio, dataclasses, pathlib, json, itertools, collections, math, and re.",
       "Do NOT use python_sandbox when you need third-party packages (numpy, pandas, requests) or host filesystem/network; use bash instead.",
-      "In python_sandbox, remember: no 'random' or 'time' modules, no class inheritance, no 'yield' generators, and no 'del' statement (use .pop() for dicts).",
+      "Use python_sandbox for random simulations, shuffling, and probability calculations (random), time/date conversions and formatting (time, datetime), and object cloning (copy.deepcopy).",
+      "In python_sandbox, remember: no class inheritance, no 'yield' generators, and no 'del' statement (use .pop() for dicts). Single sleeps are capped at 5 s and return early.",
       ...(bridgeEnabled
         ? [
             "Inside python_sandbox, bridge read-only pi tools (read/grep/find/ls) are callable with 'await' (e.g. 'await grep(\"TODO\")') — use python_sandbox loops to aggregate results across many files; intermediate output never enters context, only what the code prints.",
@@ -459,8 +548,8 @@ export default function montySandboxExtension(pi: ExtensionAPI) {
     parameters: Type.Object({
       code: Type.String({
         description:
-          "Pure Python snippet. Supported stdlib: math, re, json, itertools, collections, dataclasses, datetime, functools, pathlib, asyncio, base64, binascii, sys, typing, unicodedata. " +
-          "No external packages (no numpy/pandas), no random/time/csv, no class inheritance, no yield, no del.",
+          "Pure Python snippet. Supported stdlib: math, re, json, itertools, collections, dataclasses, datetime, functools, pathlib, asyncio, base64, binascii, sys, typing, unicodedata, random, time, copy. " +
+          "No external packages (no numpy/pandas), no csv/heapq/hashlib/uuid/io/urllib/enum, no class inheritance, no yield, no del. Single sleeps are capped at 5 s.",
       }),
       timeout_ms: Type.Optional(
         Type.Integer({
@@ -638,7 +727,7 @@ export default function montySandboxExtension(pi: ExtensionAPI) {
           innerMsg.includes("unresolved-import")
         ) {
           actionableHint =
-            "\n[Monty Hint]: External packages (numpy, pandas, requests) and unsupported stdlib modules (random, time, csv, copy, heapq, hashlib, uuid, io, urllib) are not available in python_sandbox. Use the 'bash' tool if you need them.";
+            "\n[Monty Hint]: External packages (numpy, pandas, requests) and unsupported stdlib modules (csv, string, heapq, hashlib, uuid, io, urllib, enum) are not available in python_sandbox. Supported stdlib includes random, time, copy, math, re, json, itertools, collections, datetime, functools, pathlib, asyncio. Use the 'bash' tool if you need anything else.";
         } else if (
           innerMsg.includes("class inheritance and metaclasses") ||
           innerMsg.includes("Class inheritance is not supported")

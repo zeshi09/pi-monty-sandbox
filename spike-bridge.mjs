@@ -46,7 +46,7 @@ const tools = {
 const pool = await Monty.create({
   typeCheck: true,
   typeCheckFormat: "concise",
-  limits: { maxMemory: 128 * 1024 * 1024, maxDurationSecs: 60 },
+  limits: { maxMemory: 128 * 1024 * 1024, maxFeedDurationSecs: 60 },
 });
 const session = await pool.checkout();
 
