@@ -72,7 +72,7 @@ Monty реализует совместимое с CPython 3.15 подмноже
 - **Неподдерживаемые модули**:
   Сторонние pip-пакеты (`numpy`, `pandas`, `requests` и т.д.) и отсутствующие модули stdlib: `io`, `heapq`, `string`, `textwrap`, `difflib`, `html`, `enum`, `uuid`, `urllib`, `contextlib`, `struct`, `logging`, `inspect`, `traceback`, `fractions`, `http`, `pickle`, `socket`, `subprocess`, `threading`, `zipfile`, `zlib` (при необходимости используйте `bash`).
 - **Неподдерживаемый синтаксис**:
-  Генераторы (`yield`), оператор `del` (используйте `dict.pop()`), декораторы методов (`@property`, `@classmethod`, `@staticmethod`), `super()`, `async for`, `async with`, группы исключений `try*`/`except*`, псевдонимы типов PEP 695 (`type`), наследование от встроенных исключений и нативных типов (например, `class MyError(Exception)`).
+  Генераторы (`yield`), оператор `del` (используйте `dict.pop()`), декораторы методов (`@property`, `@classmethod`, `@staticmethod`), `super()` (вызывайте `Base.method(self, ...)`), `globals()`/`dir()` (используйте `locals()`), `bytearray`, `async for`, `async with`, группы исключений `try*`/`except*`, псевдонимы типов PEP 695 (`type`), наследование от встроенных исключений и нативных типов (например, `class MyError(Exception)`).
 - **Ограничение `sleep`**:
   Один вызов `time.sleep()` / `asyncio.sleep()` ждёт не дольше 5 секунд и затем завершается досрочно (`time.sleep(10)` вернёт управление через ~5 с). Для реальных ожиданий используйте `bash`.
 

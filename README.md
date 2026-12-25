@@ -72,7 +72,7 @@ Monty implements a CPython 3.15-compatible subset designed for AI-generated code
 - **Unsupported Modules**:
   Third-party pip packages (`numpy`, `pandas`, `requests`, etc.) and unavailable stdlib modules such as `io`, `heapq`, `string`, `textwrap`, `difflib`, `html`, `enum`, `uuid`, `urllib`, `contextlib`, `struct`, `logging`, `inspect`, `traceback`, `fractions`, `http`, `pickle`, `socket`, `subprocess`, `threading`, `zipfile`, `zlib` (use `bash` if needed).
 - **Unsupported Syntax**:
-  Generators (`yield`), `del` statement (use `dict.pop()`), method decorators (`@property`, `@classmethod`, `@staticmethod`), `super()`, `async for`, `async with`, `try*`/`except*` exception groups, PEP 695 `type` aliases, and subclassing built-in exceptions or native types (e.g. `class MyError(Exception)`).
+  Generators (`yield`), `del` statement (use `dict.pop()`), method decorators (`@property`, `@classmethod`, `@staticmethod`), `super()` (call `Base.method(self, ...)`), `globals()`/`dir()` (use `locals()`), `bytearray`, `async for`, `async with`, `try*`/`except*` exception groups, PEP 695 `type` aliases, and subclassing built-in exceptions or native types (e.g. `class MyError(Exception)`).
 - **Sleeps are capped**:
   A single `time.sleep()` / `asyncio.sleep()` blocks for at most 5 seconds and then returns early (`time.sleep(10)` resumes after ~5 s). Use `bash` for real waits.
 
