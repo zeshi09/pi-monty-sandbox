@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.2
+
+- Fixed keyword argument handling for bridged host tools (`read`/`grep`/`find`/`ls`) with `@pydantic/monty@^1.7.0`, which passes `kwargs` as null-prototype objects (`Object.create(null)`) instead of `Object.prototype` objects ([#1](https://github.com/zeshi09/pi-monty-sandbox/pull/1) by @cuamckuu).
+
 ## 0.5.1
 
 - Expanded `[Monty Hint]` self-healing diagnostics for `globals()`/`dir()`/`vars()` (suggesting `locals()`), static `unresolved-reference` variable checks (`'name' in locals()`), `Decimal` vs `float` in `math`/`statistics`, `classmethod`/`staticmethod`/`property`, and `bytearray`.
