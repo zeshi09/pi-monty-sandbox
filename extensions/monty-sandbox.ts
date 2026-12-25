@@ -254,6 +254,27 @@ export interface BridgeTool {
 }
 
 export type BridgeLogFn = (line: string) => void;
+export type BridgeBytesFn = (bytes: number) => void;
+
+export interface TelemetryDetails {
+  durationMs?: number;
+  bridgeCalls?: number;
+  bridgeOutputBytes?: number;
+}
+
+/** Компактная строка телеметрии для TUI: "4ms" или "18ms · 3 bridge · 12KB". */
+export function formatTelemetry(details?: TelemetryDetails): string {
+  if (!details || details.durationMs === undefined) return "";
+  const parts = [`${details.durationMs}ms`];
+  if (details.bridgeCalls && details.bridgeCalls > 0) {
+    parts.push(`${details.bridgeCalls} bridge`);
+    if (details.bridgeOutputBytes !== undefined && details.bridgeOutputBytes > 0) {
+      const b = details.bridgeOutputBytes;
+      parts.push(b >= 1024 ? `${Math.round(b / 1024)}KB` : `${b}B`);
+    }
+  }
+  return parts.join(" · ");
+}
 
 /** Компактное описание вызова для стрима: [bridge] read(path="x", limit=3) */
 export function describeBridgeCall(
@@ -286,7 +307,11 @@ export function describeBridgeCall(
  */
 export function wrapPiTool(
   tool: BridgeTool,
-  options: { signal?: AbortSignal; onCall?: BridgeLogFn } = {},
+  options: {
+    signal?: AbortSignal;
+    onCall?: BridgeLogFn;
+    onResultBytes?: BridgeBytesFn;
+  } = {},
 ): (...args: unknown[]) => Promise<string> {
   const positional = Object.keys(tool.parameters.properties ?? {});
   return async (...args: unknown[]): Promise<string> => {
@@ -341,16 +366,24 @@ export function wrapPiTool(
       if (pyName) wrapped.name = pyName;
       throw wrapped;
     }
-    return result.content
+    const text = result.content
       .map((b) => (b.type === "text" ? String(b.text ?? "") : `[${b.type}]`))
       .join("\n");
+    if (options.onResultBytes) {
+      options.onResultBytes(Buffer.byteLength(text, "utf8"));
+    }
+    return text;
   };
 }
 
 /** Мост read-only тулов pi: read/grep/find/ls как Python-функции. */
 export function createBridgeTools(
   cwd: string,
-  options: { signal?: AbortSignal; onCall?: BridgeLogFn } = {},
+  options: {
+    signal?: AbortSignal;
+    onCall?: BridgeLogFn;
+    onResultBytes?: BridgeBytesFn;
+  } = {},
 ): Record<string, (...args: unknown[]) => Promise<string>> {
   const factories = [
     createReadTool,
@@ -378,14 +411,15 @@ export const BRIDGE_TOOL_SIGNATURES =
 
 /**
  * Стабы для typeCheckStubs.
- * В Monty 1.7+ `open()` уже описан в встроенном `monty-typeshed` (включая `with open(...)`
- * и бинарные режимы), поэтому стабы нужны только для бридж-функций read/grep/find/ls.
+ * - `DATA: Any` — опциональная входная переменная, пробрасываемая через `data` → `inputs: { DATA }`.
+ * - При включённом бридже — `async def` стабы для read/grep/find/ls.
+ * В Monty 1.7+ `open()` уже описан в встроенном `monty-typeshed`.
  */
 export function buildTypeCheckStubs(opts: {
   bridge: boolean;
   mount?: boolean;
 }): string {
-  const parts: string[] = [];
+  const parts: string[] = ["from typing import Any", "DATA: Any"];
   if (opts.bridge) {
     parts.push(
       "async def read(path: str, offset: int = 0, limit: int = 0) -> str: ...",
@@ -401,6 +435,7 @@ export default function montySandboxExtension(pi: ExtensionAPI) {
   let montyPool: Monty | null = null;
   let montyPoolPromise: Promise<Monty> | null = null;
   let currentSession: MontySession | null = null;
+  const snapshots = new Map<string, Buffer>();
 
   // Read-only bridge & workspace mount (opt-in через env-переменные, см. README «Configuration»)
   const cwd = process.cwd();
@@ -488,10 +523,32 @@ export default function montySandboxExtension(pi: ExtensionAPI) {
     session.close().catch(() => {});
   }
 
+  // Создание чистой REPL-сессии из пула
+  async function createFreshSession(): Promise<MontySession> {
+    const pool = await getMontyPool();
+    const stubs = buildTypeCheckStubs({
+      bridge: bridgeEnabled,
+      mount: mountMode !== null,
+    });
+    return pool.checkout({
+      typeCheck: true,
+      typeCheckFormat: "concise", // Компактные диагностические сообщения для экономии контекста LLM
+      ...(stubs ? { typeCheckStubs: stubs } : {}),
+      limits: {
+        maxMemory: 128 * 1024 * 1024, // 128 МБ RAM
+        maxFeedDurationSecs: 35, // D2: backstop на один feed (≈ один вызов тула)
+        maxTotalSleepSecs: 300, // D3: суммарный бюджет сна на сессию
+        maxSuspensions: 100_000, // D4: бюджет host-вызовов (бридж) + снов на checkout
+      },
+      osPolicy: {
+        sleep: "system",
+        sleepSystemMax: 5, // D5: один sleep — не дольше 5 с (дальше ранний возврат)
+      },
+    });
+  }
+
   // Получение или сброс REPL-сессии
   async function getOrCreateSession(reset = false): Promise<MontySession> {
-    const pool = await getMontyPool();
-
     if (reset && currentSession) {
       await closeSessionGracefully(currentSession);
       currentSession = null;
@@ -501,31 +558,14 @@ export default function montySandboxExtension(pi: ExtensionAPI) {
     }
 
     if (!currentSession) {
-      const stubs = buildTypeCheckStubs({
-        bridge: bridgeEnabled,
-        mount: mountMode !== null,
-      });
-      currentSession = await pool.checkout({
-        typeCheck: true,
-        typeCheckFormat: "concise", // Компактные диагностические сообщения для экономии контекста LLM
-        ...(stubs ? { typeCheckStubs: stubs } : {}),
-        limits: {
-          maxMemory: 128 * 1024 * 1024, // 128 МБ RAM
-          maxFeedDurationSecs: 35, // D2: backstop на один feed (≈ один вызов тула)
-          maxTotalSleepSecs: 300, // D3: суммарный бюджет сна на сессию
-          maxSuspensions: 100_000, // D4: бюджет host-вызовов (бридж) + снов на checkout
-        },
-        osPolicy: {
-          sleep: "system",
-          sleepSystemMax: 5, // D5: один sleep — не дольше 5 с (дальше ранний возврат)
-        },
-      });
+      currentSession = await createFreshSession();
     }
     return currentSession;
   }
 
   // Освобождение ресурсов при завершении сессии Pi
   pi.on("session_shutdown", async () => {
+    snapshots.clear();
     if (currentSession) {
       await closeSessionGracefully(currentSession);
       currentSession = null;
@@ -558,6 +598,62 @@ export default function montySandboxExtension(pi: ExtensionAPI) {
         closeWorkspaceMount();
       }
       ctx.ui.notify("Python Monty sandbox session reset.", "info");
+    },
+  });
+
+  // Снапшот состояния REPL: /pysnap [name]
+  pi.registerCommand("pysnap", {
+    description:
+      "Save a snapshot of the current Python Monty REPL session (/pysnap [name])",
+    handler: async (args, ctx) => {
+      const name = (typeof args === "string" ? args.trim() : "") || "default";
+      if (!currentSession) {
+        ctx.ui.notify(
+          "No active Python sandbox session to snapshot.",
+          "warning",
+        );
+        return;
+      }
+      const dump = await currentSession.dump();
+      snapshots.set(name, dump);
+      const sizeStr =
+        dump.byteLength >= 1024
+          ? `${(dump.byteLength / 1024).toFixed(1)} KB`
+          : `${dump.byteLength} B`;
+      ctx.ui.notify(
+        `Saved Python sandbox snapshot '${name}' (${sizeStr}).`,
+        "info",
+      );
+    },
+  });
+
+  // Восстановление снапшота REPL: /pyrestore [name]
+  pi.registerCommand("pyrestore", {
+    description:
+      "Restore a previously saved Python Monty REPL snapshot (/pyrestore [name])",
+    handler: async (args, ctx) => {
+      const name = (typeof args === "string" ? args.trim() : "") || "default";
+      const blob = snapshots.get(name);
+      if (!blob) {
+        ctx.ui.notify(
+          `No Python sandbox snapshot named '${name}'. Use /pysnap first.`,
+          "warning",
+        );
+        return;
+      }
+      const fresh = await createFreshSession();
+      try {
+        await fresh.loadSession(blob);
+      } catch (err) {
+        await closeSessionGracefully(fresh);
+        throw err;
+      }
+      const prev = currentSession;
+      currentSession = fresh;
+      if (prev) {
+        await closeSessionGracefully(prev);
+      }
+      ctx.ui.notify(`Restored Python sandbox snapshot '${name}'.`, "info");
     },
   });
 
@@ -627,6 +723,12 @@ export default function montySandboxExtension(pi: ExtensionAPI) {
           "Pure Python 3.15 snippet. Supports classes/inheritance, with, match/case, and stdlib: math, decimal, statistics, re, json, csv, tomllib, fnmatch, hashlib, bisect, itertools, collections, dataclasses, datetime, time, functools, pathlib, asyncio, random, copy. " +
           "No third-party packages, no io/heapq/uuid/enum/urllib/struct/zipfile, no yield/del/@property/super()/async for. Single sleeps are capped at 5 s.",
       }),
+      data: Type.Optional(
+        Type.Unknown({
+          description:
+            "Optional JSON/structured data or raw string injected into the sandbox as the global variable `DATA` before running `code` (avoids string escaping issues).",
+        }),
+      ),
       timeout_ms: Type.Optional(
         Type.Integer({
           description:
@@ -664,10 +766,12 @@ export default function montySandboxExtension(pi: ExtensionAPI) {
 
       let stdout = "";
       let timer: NodeJS.Timeout | null = null;
+      const startTime = performance.now();
 
       // Read-only bridge: pi-тулы как Python-функции + опциональный /workspace маунт.
       // Каждый бридж-вызов виден в стриме как [bridge]-строка — TUI показывает, что трогал код.
       let bridgeCalls = 0;
+      let bridgeOutputBytes = 0;
       const emitRunning = () => {
         if (onUpdate) {
           onUpdate({
@@ -684,9 +788,13 @@ export default function montySandboxExtension(pi: ExtensionAPI) {
               stdout += `\n${line}`;
               emitRunning();
             },
+            onResultBytes: (bytes) => {
+              bridgeOutputBytes += bytes;
+            },
           })
         : undefined;
       const mount = getWorkspaceMount();
+      const inputs = params.data !== undefined ? { DATA: params.data } : undefined;
 
       try {
         const timeoutPromise = new Promise<never>((_, reject) => {
@@ -719,6 +827,7 @@ export default function montySandboxExtension(pi: ExtensionAPI) {
             stdout += chunk;
             emitRunning();
           },
+          ...(inputs ? { inputs } : {}),
           ...(externalLookup ? { externalLookup } : {}),
           ...(mount ? { mount } : {}),
         });
@@ -752,12 +861,14 @@ export default function montySandboxExtension(pi: ExtensionAPI) {
           output = "Execution completed successfully (no output).";
         }
 
+        const durationMs = Math.max(0, Math.round(performance.now() - startTime));
         return {
           content: [{ type: "text", text: output }],
           details: {
             status: "success",
             hasValue: result !== undefined && result !== null,
-            ...(bridgeEnabled ? { bridgeCalls } : {}),
+            durationMs,
+            ...(bridgeEnabled ? { bridgeCalls, bridgeOutputBytes } : {}),
           },
         };
       } catch (err: any) {
@@ -898,16 +1009,21 @@ export default function montySandboxExtension(pi: ExtensionAPI) {
           0,
         );
       }
+      const telemetry = formatTelemetry(
+        result.details as TelemetryDetails | undefined,
+      );
+      const badge = telemetry ? theme.fg("dim", `[${telemetry}] `) : "";
       if (!expanded && textVal.length > 200) {
         return new Text(
           theme.fg("success", "✓ ") +
+            badge +
             theme.fg("dim", `${textVal.slice(0, 197)}...`),
           0,
           0,
         );
       }
       return new Text(
-        theme.fg("success", "✓ ") + theme.fg("muted", textVal),
+        theme.fg("success", "✓ ") + badge + theme.fg("muted", textVal),
         0,
         0,
       );

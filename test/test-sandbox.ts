@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import montySandboxExtension, {
   formatResult,
+  formatTelemetry,
   wrapPiTool,
   describeBridgeCall,
   envFlag,
@@ -16,14 +17,14 @@ import type {
 // Mock ExtensionAPI
 let registeredTool: ToolDefinition | null = null;
 let shutdownHandler: (() => Promise<void>) | null = null;
-let registeredCommand: { name: string; handler: any } | null = null;
+const registeredCommands = new Map<string, any>();
 
 const mockPi: ExtensionAPI = {
   registerTool(def: any) {
     registeredTool = def;
   },
   registerCommand(name: string, opts: any) {
-    registeredCommand = { name, handler: opts.handler };
+    registeredCommands.set(name, opts.handler);
   },
   on(event: string, handler: any) {
     if (event === "session_shutdown") {
@@ -32,9 +33,12 @@ const mockPi: ExtensionAPI = {
   },
 } as unknown as ExtensionAPI;
 
+const notifications: Array<{ msg: string; type: string }> = [];
 const mockContext: any = {
   ui: {
-    notify(_msg: string, _type: string) {},
+    notify(msg: string, type: string) {
+      notifications.push({ msg, type });
+    },
   },
 };
 
@@ -143,6 +147,25 @@ async function runTests() {
     }
   }
   console.log("✓ formatResult unit tests passed.");
+
+  // formatTelemetry unit tests
+  if (formatTelemetry(undefined) !== "")
+    throw new Error("formatTelemetry(undefined) failed");
+  if (formatTelemetry({ durationMs: 3 }) !== "3ms")
+    throw new Error("formatTelemetry(durationMs) failed");
+  if (
+    formatTelemetry({ durationMs: 18, bridgeCalls: 2, bridgeOutputBytes: 512 }) !==
+    "18ms · 2 bridge · 512B"
+  ) {
+    throw new Error("formatTelemetry(bytes) failed");
+  }
+  if (
+    formatTelemetry({ durationMs: 25, bridgeCalls: 4, bridgeOutputBytes: 4096 }) !==
+    "25ms · 4 bridge · 4KB"
+  ) {
+    throw new Error("formatTelemetry(KB) failed");
+  }
+  console.log("✓ formatTelemetry unit tests passed.");
 
   console.log("\n=== 2. Initializing Extension ===");
   montySandboxExtension(mockPi);
@@ -397,11 +420,85 @@ async function runTests() {
   }
   console.log("✓ Monty actionable hints passed.");
 
-  console.log("\n=== 11. Testing /pyreset Command & Reset Session ===");
-  if (registeredCommand && registeredCommand.name === "pyreset") {
-    await registeredCommand.handler([], mockContext);
-    console.log("Executed /pyreset command successfully.");
+  console.log("\n=== 11. Testing /pyreset, /pysnap & /pyrestore Commands ===");
+  const pyresetHandler = registeredCommands.get("pyreset");
+  const pysnapHandler = registeredCommands.get("pysnap");
+  const pyrestoreHandler = registeredCommands.get("pyrestore");
+  if (!pyresetHandler || !pysnapHandler || !pyrestoreHandler) {
+    throw new Error("Missing expected slash commands (pyreset/pysnap/pyrestore)");
   }
+
+  // Test `data` -> `DATA` input injection + telemetry durationMs
+  const resData = await registeredTool.execute(
+    "call-data-input",
+    {
+      data: { items: [{ price: 10 }, { price: 25 }], raw: 'quote "here"\nline2' },
+      code: 'total = sum(x["price"] for x in DATA["items"])\n(total, "line2" in DATA["raw"])',
+    },
+    undefined,
+    undefined,
+    mockContext,
+  );
+  if (!getText(resData).includes("--> (35, True)")) {
+    throw new Error(`data input injection failed: ${getText(resData)}`);
+  }
+  const detailsData = resData.details as any;
+  if (typeof detailsData?.durationMs !== "number" || detailsData.durationMs < 0) {
+    throw new Error(`durationMs telemetry missing: ${JSON.stringify(detailsData)}`);
+  }
+  console.log(`✓ data -> DATA injection & telemetry (${detailsData.durationMs}ms) passed.`);
+
+  // Snapshot -> mutate -> restore -> verify rollback
+  await pysnapHandler("chk1", mockContext);
+  await registeredTool.execute(
+    "call-snap-mutate",
+    { code: "total = 999\nafter_snap = True" },
+    undefined,
+    undefined,
+    mockContext,
+  );
+  await pyrestoreHandler("chk1", mockContext);
+  const resRestored = await registeredTool.execute(
+    "call-snap-check",
+    { code: "total" },
+    undefined,
+    undefined,
+    mockContext,
+  );
+  if (!getText(resRestored).includes("--> 35")) {
+    throw new Error(`snapshot restore failed: ${getText(resRestored)}`);
+  }
+  // Confirm post-snapshot variable is gone (both runtime & ty typecheck state rolled back)
+  try {
+    await registeredTool.execute(
+      "call-snap-check-gone",
+      { code: "after_snap" },
+      undefined,
+      undefined,
+      mockContext,
+    );
+    throw new Error("after_snap should not exist after /pyrestore!");
+  } catch (err: any) {
+    if (
+      !err.message.includes("unresolved-reference") &&
+      !err.message.includes("NameError")
+    ) {
+      throw new Error(`unexpected error for rolled-back var: ${err.message}`);
+    }
+  }
+
+  // Missing snapshot should notify warning without throwing
+  const notifCountBefore = notifications.length;
+  await pyrestoreHandler("does-not-exist", mockContext);
+  if (
+    notifications.length <= notifCountBefore ||
+    notifications[notifications.length - 1].type !== "warning"
+  ) {
+    throw new Error("missing snapshot did not emit warning notification");
+  }
+  console.log("✓ /pysnap & /pyrestore rollback passed.");
+
+  await pyresetHandler("", mockContext);
   console.log("✓ /pyreset command passed.");
 
   console.log(
@@ -833,6 +930,10 @@ async function runTests() {
   if (!text2.includes("matches:")) throw new Error("bridge grep e2e failed");
   if (!res.details || res.details.bridgeCalls !== 2)
     throw new Error(`bridgeCalls expected 2, got ${res.details?.bridgeCalls}`);
+  if (!res.details.bridgeOutputBytes || res.details.bridgeOutputBytes <= 0)
+    throw new Error(`bridgeOutputBytes expected > 0, got ${res.details?.bridgeOutputBytes}`);
+  if (typeof res.details.durationMs !== "number" || res.details.durationMs < 0)
+    throw new Error(`durationMs missing in bridge details`);
   if (!upd.some((u) => String(getText(u)).includes("[bridge] grep("))) {
     throw new Error("[bridge] log lines missing from stream");
   }

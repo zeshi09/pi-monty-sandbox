@@ -17,10 +17,11 @@ Available on the [Pi Package Catalog](https://pi.dev/packages).
 - **Self-Healing Guidance**: Clear actionable `[Monty Hint]` diagnostics when code hits real sandbox boundaries (unsupported modules, `async for`/`async with`, exception groups, native subclassing), steering the LLM to the right workaround.
 - **Resource Limits**: Configurable execution timeouts and memory limits enforced inside the Rust VM (128 MB memory cap, per-call execution backstop + 1 s grace, session budgets for cumulative sleep time and host-call suspensions).
 - **Type Checking**: Automatic static syntax and type checking diagnostics via Monty's bundled [`ty`](https://docs.astral.sh/ty/) before execution.
-- **Live Output Streaming & Custom TUI**: Streams `print()` stdout/stderr and `[bridge]` calls to the Pi TUI with styled headers, progress indicators, and Python tracebacks.
+- **Live Output Streaming & Custom TUI**: Streams `print()` stdout/stderr and `[bridge]` calls to the Pi TUI with styled headers, execution telemetry (`[4ms]`, `[18ms · 3 bridge · 12KB]`), progress indicators, and Python tracebacks.
+- **Structured Input Passing (`data` → `DATA`)**: Pass JSON objects, arrays, or raw strings via the `data` parameter without fragile string escaping inside Python code.
 - **Concurrent Read-only Bridge (opt-in)**: Exposes pi's `read`/`grep`/`find`/`ls` tools as `async` Python functions (`await grep("TODO")`, `await asyncio.gather(...)`) with streamed async dispatch (`streamAsyncCalls: true`) and typed Python exceptions (`FileNotFoundError`, `PermissionError`, `TypeError`).
 - **Workspace Mounts (`read-only` or `overlay`, opt-in)**: Mounts the project workspace at `/workspace` (default `cwd`) so `open()`, `pathlib.Path`, `os.listdir()`, and local `.py` module imports work directly — with `overlay` keeping all writes strictly in memory.
-- **Convenient Controls**: Reset the REPL session (and clear any in-memory `overlay` writes) anytime via `/pyreset` or `reset_session: true`.
+- **Session Snapshots & Reset**: Save and restore REPL checkpoints anytime via `/pysnap [name]` and `/pyrestore [name]`, or reset state (and any in-memory `overlay` writes) via `/pyreset` or `reset_session: true`.
 
 ## Installation
 
@@ -167,12 +168,15 @@ print(Path("/workspace/preview_summary.txt").read_text())
 | Parameter | Type | Description | Default |
 | --- | --- | --- | --- |
 | `code` | `string` | Pure Python 3.15 code snippet to execute | *Required* |
+| `data` | `any` | Optional JSON/structured data or raw string injected as global `DATA` before execution | *Optional* |
 | `timeout_ms` | `integer` | Execution timeout in milliseconds (`100`–`30000`) | `5000` (`15000` with bridge) |
 | `reset_session` | `boolean` | Clear variables, state, and overlay writes to start a fresh REPL session | `false` |
 
 ### Commands
 
 - `/pyreset`: Resets the Python REPL sandbox session (clearing all defined variables, imported modules, and in-memory `overlay` writes).
+- `/pysnap [name]`: Saves a binary snapshot of the current REPL session (default slot: `default`).
+- `/pyrestore [name]`: Restores a previously saved REPL snapshot into a fresh worker, rolling back any changes made after `/pysnap`.
 
 ## Security Model
 
