@@ -9,6 +9,7 @@ import montySandboxExtension, {
   mapHostErrorToPythonName,
   type BridgeTool,
 } from "../extensions/monty-sandbox.ts";
+import { createBridgeLimiter } from "../extensions/monty/bridge.ts";
 import type {
   ExtensionAPI,
   ToolDefinition,
@@ -24,7 +25,7 @@ const mockPi: ExtensionAPI = {
     registeredTool = def;
   },
   registerCommand(name: string, opts: any) {
-    registeredCommands.set(name, opts.handler);
+    registeredCommands.set(name, opts);
   },
   on(event: string, handler: any) {
     if (event === "session_shutdown") {
@@ -35,6 +36,7 @@ const mockPi: ExtensionAPI = {
 
 const notifications: Array<{ msg: string; type: string }> = [];
 const mockContext: any = {
+  cwd: process.cwd(),
   ui: {
     notify(msg: string, type: string) {
       notifications.push({ msg, type });
@@ -64,6 +66,27 @@ async function runTests() {
     throw new Error("formatResult(Set) failed");
   if (formatResult(new Set()) !== "set()")
     throw new Error("formatResult(empty Set) failed");
+  // Nested None, cycles, DAG budget, bytes escaping & preview cap
+  if (formatResult([1, null, 2]) !== "[1, None, 2]")
+    throw new Error(`nested None in list failed: ${formatResult([1, null, 2])}`);
+  if (formatResult(new Map([["a", null]])) !== '{"a": None}')
+    throw new Error(`nested None in Map failed: ${formatResult(new Map([["a", null]]))}`);
+  const cyc: unknown[] = [];
+  cyc.push(cyc);
+  if (formatResult(cyc) !== "[[...]]")
+    throw new Error(`circular list failed: ${formatResult(cyc)}`);
+  let dag: unknown[] = ["leaf"];
+  for (let i = 0; i < 14; i++) dag = [dag, dag];
+  const dagOut = formatResult(dag);
+  if (dagOut.length > 70_000)
+    throw new Error(`DAG budget exceeded: ${dagOut.length}`);
+  const quotedBytes = Buffer.from('a"b\\c', "binary");
+  if (formatResult(quotedBytes) !== 'b"a\\"b\\\\c"')
+    throw new Error(`bytes quote escaping failed: ${formatResult(quotedBytes)}`);
+  const bigBytes = Buffer.alloc(10_000, 65); // 'A' * 10000
+  const bigBytesOut = formatResult(bigBytes);
+  if (!bigBytesOut.includes("<10000 bytes>"))
+    throw new Error(`big bytes preview cap failed: ${bigBytesOut.slice(0, 80)}`);
   // Monty 1.1.0 type markers
   const marker = (t: string, extra: Record<string, unknown> = {}) => ({
     __monty_type__: t,
@@ -161,9 +184,11 @@ async function runTests() {
   }
   if (
     formatTelemetry({ durationMs: 25, bridgeCalls: 4, bridgeOutputBytes: 4096 }) !==
-    "25ms · 4 bridge · 4KB"
+    "25ms · 4 bridge · 4.0KB"
   ) {
-    throw new Error("formatTelemetry(KB) failed");
+    throw new Error(
+      `formatTelemetry(KB) failed: ${formatTelemetry({ durationMs: 25, bridgeCalls: 4, bridgeOutputBytes: 4096 })}`,
+    );
   }
   console.log("✓ formatTelemetry unit tests passed.");
 
@@ -356,7 +381,43 @@ async function runTests() {
   }
   console.log("✓ User AbortSignal cancellation passed.");
 
-  console.log("\n=== 9. Testing Output Truncation ===");
+  // Pre-aborted signal must NOT kill an active REPL session
+  await registeredTool.execute(
+    "call-preabort-seed",
+    { code: "alive_after_preabort = 777" },
+    undefined,
+    undefined,
+    mockContext,
+  );
+  const preAborted = new AbortController();
+  preAborted.abort();
+  try {
+    await registeredTool.execute(
+      "call-preabort",
+      { code: "alive_after_preabort" },
+      preAborted.signal,
+      undefined,
+      mockContext,
+    );
+    throw new Error("Pre-aborted call should have rejected!");
+  } catch (err: any) {
+    if (!err.message.includes("aborted")) {
+      throw new Error(`Unexpected pre-abort error: ${err.message}`);
+    }
+  }
+  const resStillAlive = await registeredTool.execute(
+    "call-preabort-verify",
+    { code: "alive_after_preabort" },
+    undefined,
+    undefined,
+    mockContext,
+  );
+  if (!getText(resStillAlive).includes("--> 777")) {
+    throw new Error(`Pre-aborted signal killed live REPL session: ${getText(resStillAlive)}`);
+  }
+  console.log("✓ Pre-aborted signal preserved live REPL session.");
+
+  console.log("\n=== 9. Testing Output Truncation & Stdout Flood Cap ===");
   const resTrunc = await registeredTool.execute(
     "call-trunc",
     { code: 'print("LINE " * 20000)' },
@@ -369,7 +430,20 @@ async function runTests() {
   if (!textTrunc.includes("[Output truncated")) {
     throw new Error("Output was not truncated!");
   }
-  console.log("✓ Output truncation passed.");
+  // Flood test: > 512KB of print chunks should stay capped and finish fast
+  const floodStart = Date.now();
+  const resFlood = await registeredTool.execute(
+    "call-flood",
+    { code: 'for _ in range(12000):\n    print("X" * 60)' },
+    undefined,
+    () => {},
+    mockContext,
+  );
+  const floodMs = Date.now() - floodStart;
+  if (floodMs > 5000 || !getText(resFlood).includes("[Output truncated")) {
+    throw new Error(`Stdout flood test failed (${floodMs}ms)`);
+  }
+  console.log(`✓ Output truncation & stdout flood cap passed (${floodMs}ms).`);
 
   console.log("\n=== 10. Testing Monty Actionable Hints ===");
   try {
@@ -421,12 +495,15 @@ async function runTests() {
   console.log("✓ Monty actionable hints passed.");
 
   console.log("\n=== 11. Testing /pyreset, /pysnap & /pyrestore Commands ===");
-  const pyresetHandler = registeredCommands.get("pyreset");
-  const pysnapHandler = registeredCommands.get("pysnap");
-  const pyrestoreHandler = registeredCommands.get("pyrestore");
-  if (!pyresetHandler || !pysnapHandler || !pyrestoreHandler) {
+  const pyresetCmd = registeredCommands.get("pyreset");
+  const pysnapCmd = registeredCommands.get("pysnap");
+  const pyrestoreCmd = registeredCommands.get("pyrestore");
+  if (!pyresetCmd || !pysnapCmd || !pyrestoreCmd) {
     throw new Error("Missing expected slash commands (pyreset/pysnap/pyrestore)");
   }
+  const pyresetHandler = pyresetCmd.handler;
+  const pysnapHandler = pysnapCmd.handler;
+  const pyrestoreHandler = pyrestoreCmd.handler;
 
   // Test `data` -> `DATA` input injection + telemetry durationMs
   const resData = await registeredTool.execute(
@@ -448,8 +525,12 @@ async function runTests() {
   }
   console.log(`✓ data -> DATA injection & telemetry (${detailsData.durationMs}ms) passed.`);
 
-  // Snapshot -> mutate -> restore -> verify rollback
+  // Snapshot -> check completions -> mutate -> restore -> verify rollback
   await pysnapHandler("chk1", mockContext);
+  const completions = pyrestoreCmd.getArgumentCompletions?.("chk");
+  if (!completions || completions[0]?.value !== "chk1") {
+    throw new Error(`/pyrestore getArgumentCompletions failed: ${JSON.stringify(completions)}`);
+  }
   await registeredTool.execute(
     "call-snap-mutate",
     { code: "total = 999\nafter_snap = True" },
@@ -721,7 +802,11 @@ async function runTests() {
   if (envFlag("PI_MONTY_BRIDGE")) throw new Error("envFlag false failed");
   delete process.env.PI_MONTY_BRIDGE;
   if (envFlag("PI_MONTY_BRIDGE")) throw new Error("envFlag unset failed");
-  process.env.PI_MONTY_BRIDGE = savedEnv!;
+  if (savedEnv === undefined) {
+    delete process.env.PI_MONTY_BRIDGE;
+  } else {
+    process.env.PI_MONTY_BRIDGE = savedEnv;
+  }
   console.log("✓ envFlag passed.");
 
   // parseMountMode
@@ -793,8 +878,57 @@ async function runTests() {
 
   // kwargs последним объектом
   const r2 = await w("a.txt", { limit: 7 });
-  if (r1 && !r2.includes("OK:a.txt:-:7"))
+  if (!r2.includes("OK:a.txt:-:7"))
     throw new Error(`wrapPiTool kwargs failed: ${r2}`);
+
+  // неизвестный kwarg -> TypeError
+  try {
+    await w("a.txt", { bogus: 1 });
+    throw new Error("unknown kwarg should throw!");
+  } catch (e: any) {
+    if (e.name !== "TypeError" || !e.message.includes("unexpected keyword argument")) {
+      throw new Error(`unknown kwarg validation failed: ${e.name}: ${e.message}`);
+    }
+  }
+
+  // Monty type marker as positional arg must NOT be treated as kwargs
+  const markerEcho: BridgeTool = {
+    ...fakeTool,
+    name: "marker_echo",
+    execute: async (_id, params) => ({
+      content: [{ type: "text", text: `val:${(params.path as any)?.__monty_type__}` }],
+    }),
+  };
+  const rMarker = await wrapPiTool(markerEcho)({ __monty_type__: "Decimal", value: "1.5" });
+  if (rMarker !== "val:Decimal") {
+    throw new Error(`marker positional handling failed: ${rMarker}`);
+  }
+
+  // Concurrency semaphore & maxCalls limiter
+  let active = 0;
+  let peak = 0;
+  const slowTool: BridgeTool = {
+    ...fakeTool,
+    name: "slow",
+    execute: async () => {
+      active++;
+      peak = Math.max(peak, active);
+      await new Promise((r) => setTimeout(r, 25));
+      active--;
+      return { content: [{ type: "text", text: "ok" }] };
+    },
+  };
+  const limited = wrapPiTool(slowTool, { limiter: createBridgeLimiter(2, 4) });
+  await Promise.all([limited("1"), limited("2"), limited("3"), limited("4")]);
+  if (peak > 2) throw new Error(`semaphore failed: peak concurrency was ${peak}`);
+  try {
+    await limited("5");
+    throw new Error("maxCalls cap should throw!");
+  } catch (e: any) {
+    if (!e.message.includes("Bridge call limit exceeded")) {
+      throw new Error(`maxCalls error mismatch: ${e.message}`);
+    }
+  }
 
   // Python-дик как позиционный аргумент приходит как JS Map — НЕ должен трактоваться как kwargs
   const m = new Map([["path", "m.txt"]]);
@@ -902,9 +1036,9 @@ async function runTests() {
     throw new Error("mount docs missing from description");
   if (!desc2.includes("Persistent host filesystem edits"))
     throw new Error("description point 5 not adapted for bridge/mount");
-  if (registeredTool2.promptGuidelines.length !== 8) {
+  if (registeredTool2.promptGuidelines.length !== 9) {
     throw new Error(
-      `expected 8 guidelines with bridge+mount on, got ${registeredTool2.promptGuidelines.length}`,
+      `expected 9 guidelines with bridge+mount on, got ${registeredTool2.promptGuidelines.length}`,
     );
   }
   console.log("✓ bridge+mount description/guidelines passed.");
@@ -1070,8 +1204,70 @@ async function runTests() {
   if (!getText(resOverlayReset).includes("--> False")) {
     throw new Error(`overlay did not reset on reset_session: ${getText(resOverlayReset)}`);
   }
+
+  // После терминальной ошибки (таймаут) overlay также сбрасывается и LLM получает [Session reset]
+  await registeredTool3.execute(
+    "overlay-e2e-3",
+    {
+      code: `with open("/workspace/${probeName}", "w") as f:\n    f.write("before-timeout")`,
+    },
+    undefined,
+    undefined,
+    mockContext,
+  );
+  try {
+    await registeredTool3.execute(
+      "overlay-e2e-timeout",
+      { code: "while True: pass", timeout_ms: 200 },
+      undefined,
+      undefined,
+      mockContext,
+    );
+    throw new Error("overlay timeout should have failed!");
+  } catch (err: any) {
+    if (!err.message.includes("[Session reset]")) {
+      throw new Error(`Missing [Session reset] notice on timeout: ${err.message}`);
+    }
+  }
+  const resOverlayAfterTimeout = await registeredTool3.execute(
+    "overlay-e2e-4",
+    {
+      code:
+        "from pathlib import Path\n" +
+        `Path("/workspace/${probeName}").exists()`,
+    },
+    undefined,
+    undefined,
+    mockContext,
+  );
+  if (!getText(resOverlayAfterTimeout).includes("--> False")) {
+    throw new Error(`overlay did not reset after terminal error: ${getText(resOverlayAfterTimeout)}`);
+  }
+
+  // TUI renderCall & renderResult component reuse check
+  const dummyTheme: any = {
+    fg: (_c: string, s: string) => s,
+    bold: (s: string) => s,
+  };
+  const rc1 = registeredTool3.renderCall({ code: "1 + 1" }, dummyTheme, {});
+  const rc2 = registeredTool3.renderCall({ code: "2 + 2" }, dummyTheme, { lastComponent: rc1 });
+  if (rc1 !== rc2) throw new Error("renderCall did not reuse lastComponent");
+  const rr1 = registeredTool3.renderResult(
+    { content: [{ type: "text", text: "ok" }], details: { durationMs: 2 } },
+    { expanded: false, isPartial: false },
+    dummyTheme,
+    { isError: false },
+  );
+  const rr2 = registeredTool3.renderResult(
+    { content: [{ type: "text", text: "ok2" }], details: { durationMs: 3 } },
+    { expanded: false, isPartial: false },
+    dummyTheme,
+    { isError: false, lastComponent: rr1 },
+  );
+  if (rr1 !== rr2) throw new Error("renderResult did not reuse lastComponent");
+
   if (shutdownHandlers3.length > 0) await shutdownHandlers3[0]();
-  console.log("✓ overlay workspace mount & reset passed.");
+  console.log("✓ overlay workspace mount, terminal reset & TUI render passed.");
 
   console.log("\n🎉 ALL 16 TEST SUITES PASSED SUCCESSFULLY!");
 }

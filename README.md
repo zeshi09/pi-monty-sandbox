@@ -6,7 +6,7 @@ Safe, high-performance Python 3.15 execution sandbox extension for [Pi Coding Ag
 
 Available on the [Pi Package Catalog](https://pi.dev/packages).
 
-> **Requirements**: Node.js `>= 22.18` (required by `@pydantic/monty@^1.7.0`).
+> **Requirements**: Node.js `>= 22.19` (required by `@earendil-works/pi-coding-agent@^0.85.1` and `@pydantic/monty@^1.7.0`).
 
 ## Features
 
@@ -83,7 +83,7 @@ Optional features are controlled by environment variables set where pi runs (e.g
 | Variable | Values | Default | Effect |
 | --- | --- | --- | --- |
 | `PI_MONTY_BRIDGE` | `1` / `true` / `yes` | off | Bridges pi's read-only tools (`read`, `grep`, `find`, `ls`) into the sandbox as `async` Python functions. Calls execute concurrently via `streamAsyncCalls: true`, raise typed Python exceptions (`FileNotFoundError`, `PermissionError`, `TypeError`), and log `[bridge] name(args)` lines in streamed output. Default `timeout_ms` rises to `15000`. |
-| `PI_MONTY_MOUNT_WORKSPACE` | `1` / `ro` / `read-only` | off | Mounts the project workspace read-only at `/workspace` (default `cwd`). `open()`, `pathlib.Path`, `os.listdir()`, and local `.py` imports work directly; writes raise `PermissionError`. |
+| `PI_MONTY_MOUNT_WORKSPACE` | `1` / `true` / `yes` / `ro` / `read-only` | off | Mounts the project workspace read-only at `/workspace` (default `cwd`). `open()`, `pathlib.Path`, `os.listdir()`, and local `.py` imports work directly; writes raise `PermissionError`. |
 | `PI_MONTY_MOUNT_WORKSPACE` | `overlay` | off | Mounts the project workspace at `/workspace` in **in-memory overlay** mode: reads see the real workspace, writes stay strictly in sandbox memory (never touching host disk), and overlay writes are cleared on `/pyreset` or `reset_session: true`. |
 
 > Any other value for `PI_MONTY_MOUNT_WORKSPACE` (including `read-write`) is intentionally ignored to keep the host filesystem immutable.
@@ -175,15 +175,15 @@ print(Path("/workspace/preview_summary.txt").read_text())
 ### Commands
 
 - `/pyreset`: Resets the Python REPL sandbox session (clearing all defined variables, imported modules, and in-memory `overlay` writes).
-- `/pysnap [name]`: Saves a binary snapshot of the current REPL session (default slot: `default`).
-- `/pyrestore [name]`: Restores a previously saved REPL snapshot into a fresh worker, rolling back any changes made after `/pysnap`.
+- `/pysnap [name]`: Saves a binary snapshot of the current REPL session (default slot: `default`). Note: in-memory `overlay` filesystem writes are not included in REPL snapshots.
+- `/pyrestore [name]`: Restores a previously saved REPL snapshot into a fresh worker (with tab-completion for saved slot names), rolling back Python variables and type-check state made after `/pysnap`.
 
 ## Security Model
 
 Pi by design has no built-in sandboxing (built-in bash and file tools run with host user privileges). `pi-monty-sandbox` provides a dedicated safe computing layer for calculations, data parsing, algorithmic problem solving, and untrusted Python execution.
 
-- **Read-only Bridge (`PI_MONTY_BRIDGE=1`)**: Exposes only the read-only tools the agent can already invoke directly (`read`/`grep`/`find`/`ls`), eliminating round-trip overhead without expanding the attack surface. Mutating tools (`bash`, `edit`, `write`), environment variables, and network are never bridged.
-- **Workspace Mount (`PI_MONTY_MOUNT_WORKSPACE`)**: Supports only `read-only` and in-memory `overlay` modes enforced by Monty's Rust VM (`cap-std` directory capabilities). `read-write` is intentionally disabled so sandboxed code can never modify host files.
+- **Read-only Bridge (`PI_MONTY_BRIDGE=1`)**: Exposes only the read-only tools the agent can already invoke directly (`read`/`grep`/`find`/`ls`), with concurrency (max 8) and per-snippet call (max 100) limits. Note that pi's built-in read tools have the same filesystem read scope as direct tool calls (including paths outside `cwd` or secret files such as `.env` / `.git/config` readable by the host user). Mutating tools (`bash`, `edit`, `write`), environment variables, and network are never bridged.
+- **Workspace Mount (`PI_MONTY_MOUNT_WORKSPACE`)**: Supports only `read-only` and in-memory `overlay` modes enforced by Monty's Rust VM (`cap-std` directory capabilities). `read-write` is intentionally disabled so sandboxed code can never modify host files. Be aware that files inside the mounted `cwd` (such as `.env`) are readable when workspace mounting is enabled.
 
 ## License
 

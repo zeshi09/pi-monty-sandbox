@@ -1,6 +1,6 @@
 {
   "name": "pi-monty-sandbox",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Safe Python execution sandbox for Pi coding agent powered by Pydantic Monty (Rust VM)",
   "type": "module",
   "license": "MIT",
@@ -19,20 +19,23 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-strip-types test/test-sandbox.ts"
+    "test": "node --experimental-strip-types test/test-sandbox.ts",
+    "prepublishOnly": "npm run typecheck && npm test"
   },
   "files": [
     "extensions",
+    "CHANGELOG.md",
     "README.md",
     "README.ru.md"
   ],
   "pi": {
     "extensions": [
       "./extensions/monty-sandbox.ts"
-    ]
+    ],
+    "changelogPath": "./CHANGELOG.md"
   },
   "engines": {
-    "node": ">=22.18.0"
+    "node": ">=22.19.0"
   },
   "dependencies": {
     "@pydantic/monty": "^1.7.0"
@@ -43,10 +46,10 @@
     "typebox": "*"
   },
   "devDependencies": {
-    "@earendil-works/pi-coding-agent": "latest",
-    "@earendil-works/pi-tui": "latest",
-    "@types/node": "^20.0.0",
-    "typebox": "latest",
+    "@earendil-works/pi-coding-agent": "^0.85.1",
+    "@earendil-works/pi-tui": "^0.85.1",
+    "@types/node": "^22.0.0",
+    "typebox": "^1.0.0",
     "typescript": "^5.5.0"
   }
 }
