@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.1
+
+- Expanded `[Monty Hint]` self-healing diagnostics for `globals()`/`dir()`/`vars()` (suggesting `locals()`), static `unresolved-reference` variable checks (`'name' in locals()`), `Decimal` vs `float` in `math`/`statistics`, `classmethod`/`staticmethod`/`property`, and `bytearray`.
+- Updated `promptGuidelines` with `Base.method(self, ...)`, `locals()`, and `bytearray` guidance.
+
 ## 0.5.0
 
 - **Security & Stability (P0)**:
