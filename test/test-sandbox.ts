@@ -1049,6 +1049,16 @@ async function runTests() {
     throw new Error(`onCall logged ${calls.length} calls, expected 2`);
   if (!calls[0].startsWith("[bridge] fake_read("))
     throw new Error(`onCall format failed: ${calls[0]}`);
+
+  // kwargs из Monty 1.7+ приходят как объект с null-прототипом (Object.create(null),
+  // constructor === undefined) — должен распознаваться как kwargs, а не positional
+  const nullProtoKwargs: Record<string, unknown> = Object.assign(
+    Object.create(null),
+    { limit: 9 },
+  );
+  const r2b = await w("a.txt", nullProtoKwargs);
+  if (!r2b.includes("OK:a.txt:-:9"))
+    throw new Error(`wrapPiTool null-proto kwargs failed: ${r2b}`);
   console.log("✓ wrapPiTool passed.");
 
   console.log(
@@ -1136,6 +1146,25 @@ async function runTests() {
     throw new Error(`bridge FileNotFoundError catch failed: ${textBridgeErr}`);
   }
   console.log("✓ bridge typed FileNotFoundError catch passed.");
+
+  // kwargs-вызовы бриджа: Monty 1.7+ передаёт kwargs как null-prototype объект,
+  // а не как plain object — путь/лимит должны доехать до host-тула
+  const resBridgeKwargs = await registeredTool2.execute(
+    "bridge-e2e-kwargs",
+    {
+      code:
+        'hits = await grep("function isPlainKwargsObject", path="extensions/monty/bridge.ts", literal=True)\n' +
+        '"isPlainKwargsObject" in hits',
+    },
+    undefined,
+    undefined,
+    mockContext,
+  );
+  const textBridgeKwargs = getText(resBridgeKwargs);
+  if (!textBridgeKwargs.includes("--> True")) {
+    throw new Error(`bridge kwargs e2e failed: ${textBridgeKwargs}`);
+  }
+  console.log("✓ bridge kwargs e2e passed.");
 
   // Read-only маунт /workspace: контекстный менеджер with open(...) работает, запись запрещена
   const resMount = await registeredTool2.execute(
