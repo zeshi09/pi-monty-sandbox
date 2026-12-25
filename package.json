@@ -1,6 +1,6 @@
 {
   "name": "pi-monty-sandbox",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Safe Python execution sandbox for Pi coding agent powered by Pydantic Monty (Rust VM)",
   "type": "module",
   "license": "MIT",
@@ -23,15 +23,19 @@
   },
   "files": [
     "extensions",
-    "README.md"
+    "README.md",
+    "README.ru.md"
   ],
   "pi": {
     "extensions": [
       "./extensions/monty-sandbox.ts"
     ]
   },
+  "engines": {
+    "node": ">=22.18.0"
+  },
   "dependencies": {
-    "@pydantic/monty": "^1.1.0"
+    "@pydantic/monty": "^1.7.0"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",

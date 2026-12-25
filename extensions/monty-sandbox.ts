@@ -15,6 +15,8 @@ import {
   MontySyntaxError,
   MontyTypingError,
   MontyCrashedError,
+  MontyConfigurationError,
+  ProtocolError,
   type MontySession,
 } from "@pydantic/monty";
 import { MountDir } from "@pydantic/monty/node";
@@ -108,6 +110,8 @@ export function formatResult(val: unknown): string {
         if (real === 0) return `${imag}j`;
         return `(${real}${imag >= 0 ? "+" : ""}${imag}j)`;
       }
+      case "Decimal":
+        return `Decimal('${obj.value ?? ""}')`;
       case "Ellipsis":
         return "...";
       case "NotImplemented":
@@ -184,6 +188,56 @@ export function envFlag(name: string): boolean {
   return v !== undefined && ["1", "true", "yes"].includes(v.toLowerCase());
 }
 
+export type WorkspaceMountMode = "read-only" | "overlay";
+
+/**
+ * Разбор режима маунта воркспейса из `PI_MONTY_MOUNT_WORKSPACE`.
+ * - "1" / "true" / "yes" / "ro" / "read-only" -> "read-only"
+ * - "overlay" -> "overlay" (запись остаётся в памяти песочницы, диск хоста не трогается)
+ * - всё остальное (включая "read-write") -> null (маунт выключен)
+ */
+export function parseMountMode(value?: string): WorkspaceMountMode | null {
+  if (!value) return null;
+  const normalized = value.trim().toLowerCase();
+  if (["1", "true", "yes", "ro", "read-only"].includes(normalized)) {
+    return "read-only";
+  }
+  if (normalized === "overlay") {
+    return "overlay";
+  }
+  return null;
+}
+
+/**
+ * Сопоставляет JS/Node-ошибку host-тула с именем встроенного Python-исключения,
+ * чтобы песочница могла ловить её через `except FileNotFoundError:` и т.д.
+ */
+export function mapHostErrorToPythonName(err: unknown): string | undefined {
+  const e = err as { code?: unknown; name?: unknown; message?: unknown } | null;
+  const code = typeof e?.code === "string" ? e.code.toUpperCase() : "";
+  const msg = typeof e?.message === "string" ? e.message : String(err ?? "");
+
+  if (code === "ENOENT" || /\bENOENT\b|no such file|not found/i.test(msg)) {
+    return "FileNotFoundError";
+  }
+  if (
+    code === "EACCES" ||
+    code === "EPERM" ||
+    /\bE(?:ACCES|PERM)\b|permission denied/i.test(msg)
+  ) {
+    return "PermissionError";
+  }
+  if (code === "EISDIR" || /\bEISDIR\b|is a directory/i.test(msg)) {
+    return "IsADirectoryError";
+  }
+  if (code === "ENOTDIR" || /\bENOTDIR\b|not a directory/i.test(msg)) {
+    return "NotADirectoryError";
+  }
+  if (e?.name === "TypeError") return "TypeError";
+  if (e?.name === "RangeError") return "ValueError";
+  return undefined;
+}
+
 /** Срез pi-тула, на который опирается мост (см. pi-code-tool src/pi/bridge.ts). */
 export interface BridgeTool {
   name: string;
@@ -254,17 +308,21 @@ export function wrapPiTool(
     positionalArgs.forEach((v, i) => {
       const name = positional[i];
       if (!name) {
-        throw new Error(
+        const err = new Error(
           `${tool.name}() takes at most ${positional.length} argument(s)`,
         );
+        err.name = "TypeError";
+        throw err;
       }
       input[name] = v;
     });
     for (const [k, v] of Object.entries(kwargs)) {
       if (k in input) {
-        throw new Error(
+        const err = new Error(
           `${tool.name}() got multiple values for argument '${k}'`,
         );
+        err.name = "TypeError";
+        throw err;
       }
       input[k] = v;
     }
@@ -278,7 +336,10 @@ export function wrapPiTool(
       result = await tool.execute(`bridge-${tool.name}`, input, options.signal);
     } catch (e) {
       const raw = (e as Error)?.message || String(e);
-      throw new Error(`${tool.name}() failed: ${raw}`);
+      const wrapped = new Error(`${tool.name}() failed: ${raw}`);
+      const pyName = mapHostErrorToPythonName(e);
+      if (pyName) wrapped.name = pyName;
+      throw wrapped;
     }
     return result.content
       .map((b) => (b.type === "text" ? String(b.text ?? "") : `[${b.type}]`))
@@ -316,26 +377,15 @@ export const BRIDGE_TOOL_SIGNATURES =
   "ls(path=..., limit=...)";
 
 /**
- * Стабы для typeCheckStubs. ВАЖНО: кастомные стабы ЗАМЕНЯЮТ встроенный набор ty,
- * поэтому собираем только нужное по флагам:
- * - маунт воркспейса: стаб open() возвращающего файл-хендл (в рантайме MontyFileHandle);
- * - бридж: async def стабы read/grep/find/ls по схемам pi-тулов (бриджнутые тулы —
- *   асинхронные host-функции, вызываются как `await read(...)`).
+ * Стабы для typeCheckStubs.
+ * В Monty 1.7+ `open()` уже описан в встроенном `monty-typeshed` (включая `with open(...)`
+ * и бинарные режимы), поэтому стабы нужны только для бридж-функций read/grep/find/ls.
  */
 export function buildTypeCheckStubs(opts: {
   bridge: boolean;
-  mount: boolean;
+  mount?: boolean;
 }): string {
   const parts: string[] = [];
-  if (opts.mount) {
-    parts.push(
-      "class _SandboxFile:",
-      "    def read(self) -> str: ...",
-      "    def write(self, data: str) -> int: ...",
-      "    def close(self) -> None: ...",
-      'def open(path: str, mode: str = "r", buffering: int = -1) -> _SandboxFile: ...',
-    );
-  }
   if (opts.bridge) {
     parts.push(
       "async def read(path: str, offset: int = 0, limit: int = 0) -> str: ...",
@@ -352,21 +402,33 @@ export default function montySandboxExtension(pi: ExtensionAPI) {
   let montyPoolPromise: Promise<Monty> | null = null;
   let currentSession: MontySession | null = null;
 
-  // Read-only bridge (opt-in через env-переменные, см. README «Configuration»)
+  // Read-only bridge & workspace mount (opt-in через env-переменные, см. README «Configuration»)
   const cwd = process.cwd();
   const bridgeEnabled = envFlag("PI_MONTY_BRIDGE");
-  const mountWorkspace = envFlag("PI_MONTY_MOUNT_WORKSPACE");
+  const mountMode = parseMountMode(process.env.PI_MONTY_MOUNT_WORKSPACE);
   let workspaceMount: MountDir | null = null;
 
-  function getWorkspaceMount(): MountDir {
+  function getWorkspaceMount(): MountDir | undefined {
+    if (!mountMode) return undefined;
     if (!workspaceMount) {
       workspaceMount = new MountDir({
         hostPath: cwd,
         virtualPath: "/workspace",
-        mode: "read-only",
+        mode: mountMode,
       });
     }
     return workspaceMount;
+  }
+
+  function closeWorkspaceMount(): void {
+    if (workspaceMount) {
+      try {
+        workspaceMount.close();
+      } catch {
+        // Идемпотентное закрытие — ошибка не критична
+      }
+      workspaceMount = null;
+    }
   }
 
   // Ленивая инициализация пула воркеров с защитой от залипания rejected promise
@@ -376,6 +438,8 @@ export default function montySandboxExtension(pi: ExtensionAPI) {
       montyPoolPromise = Monty.create({
         minProcesses: 1,
         requestTimeout: 35, // Watchdog с запасом выше максимального таймаута execute (30с)
+        feedDurationLimitGrace: 1,
+        streamAsyncCalls: true, // Конкурентный запуск async-вызовов бриджа (asyncio.gather за 1 round-trip)
       })
         .then((pool) => {
           montyPool = pool;
@@ -432,26 +496,24 @@ export default function montySandboxExtension(pi: ExtensionAPI) {
       await closeSessionGracefully(currentSession);
       currentSession = null;
     }
+    if (reset && mountMode === "overlay") {
+      closeWorkspaceMount();
+    }
 
     if (!currentSession) {
+      const stubs = buildTypeCheckStubs({
+        bridge: bridgeEnabled,
+        mount: mountMode !== null,
+      });
       currentSession = await pool.checkout({
         typeCheck: true,
         typeCheckFormat: "concise", // Компактные диагностические сообщения для экономии контекста LLM
-        // STUBS: кастомные стабы заменяют встроенный набор ty — при бридже даём ty
-        // async-сигнатуры бриджа, при маунте — стаб open(); иначе unresolved-reference ДО исполнения.
-        ...(bridgeEnabled || mountWorkspace
-          ? {
-              typeCheckStubs: buildTypeCheckStubs({
-                bridge: bridgeEnabled,
-                mount: mountWorkspace,
-              }),
-            }
-          : {}),
+        ...(stubs ? { typeCheckStubs: stubs } : {}),
         limits: {
           maxMemory: 128 * 1024 * 1024, // 128 МБ RAM
           maxFeedDurationSecs: 35, // D2: backstop на один feed (≈ один вызов тула)
           maxTotalSleepSecs: 300, // D3: суммарный бюджет сна на сессию
-          maxSuspensions: 100_000, // D4: бюджет host-вызовов (бридж) + сонов на checkout
+          maxSuspensions: 100_000, // D4: бюджет host-вызовов (бридж) + снов на checkout
         },
         osPolicy: {
           sleep: "system",
@@ -468,6 +530,7 @@ export default function montySandboxExtension(pi: ExtensionAPI) {
       await closeSessionGracefully(currentSession);
       currentSession = null;
     }
+    closeWorkspaceMount();
     const pool =
       montyPool ||
       (montyPoolPromise ? await montyPoolPromise.catch(() => null) : null);
@@ -491,56 +554,69 @@ export default function montySandboxExtension(pi: ExtensionAPI) {
         await closeSessionGracefully(currentSession);
         currentSession = null;
       }
+      if (mountMode === "overlay") {
+        closeWorkspaceMount();
+      }
       ctx.ui.notify("Python Monty sandbox session reset.", "info");
     },
   });
 
   // Сигнатуры бридж-тулов включаются в описание только при PI_MONTY_BRIDGE=1
   const bridgeDocs = bridgeEnabled
-    ? "\nBRIDGED READ-ONLY HOST TOOLS (pi's own tools; call with 'await', e.g. 'await read(...)'): " +
+    ? "\nBRIDGED READ-ONLY HOST TOOLS (pi's own tools; call with 'await', e.g. 'await read(...)', or concurrently via 'await asyncio.gather(...)'): " +
       BRIDGE_TOOL_SIGNATURES +
-      '. They return text and accept positional args first, keyword args after (e.g. grep("TODO", path="src")). ' +
+      '. They return text, accept positional args first and keyword args after (e.g. grep("TODO", path="src")), and raise typed Python exceptions (FileNotFoundError, PermissionError, TypeError) on failure. ' +
       "USE THEM to loop/filter/aggregate workspace data inside one snippet — intermediate results stay out of context, " +
       "only what you print() returns to the model. Single direct grep/read calls outside the sandbox are still preferable for one-off lookups. "
     : "";
+
+  const mountDocs =
+    mountMode === "overlay"
+      ? "\nWORKSPACE MOUNT (OVERLAY): Project workspace is mounted at /workspace (default cwd) in in-memory overlay mode — open(), pathlib.Path, os.listdir(), and local .py module imports work directly; writes stay in memory and never touch host files (cleared on session reset). "
+      : mountMode === "read-only"
+        ? "\nWORKSPACE MOUNT (READ-ONLY): Project workspace is mounted read-only at /workspace (default cwd) — open(), pathlib.Path, os.listdir(), and local .py module imports work directly; writes raise PermissionError. "
+        : "";
 
   // Регистрация инструмента для агента
   pi.registerTool({
     name: "python_sandbox",
     label: "Safe Python Sandbox (Monty)",
     description:
-      "Execute pure Python code in a safe, sub-millisecond Rust sandbox (Pydantic Monty). " +
-      "Variables, functions, dataclasses, and imports persist across calls in the current session (stateful REPL). " +
-      "USE THIS TOOL FOR: mathematical calculations, combinatorial reasoning, algorithmic problem solving, " +
-      "data parsing/formatting (JSON, strings), regex testing, and async logic verification (asyncio.run / gather). " +
-      "SUPPORTED STDLIB: math, re, json, itertools (all but tee), collections (deque, Counter, defaultdict, namedtuple), " +
-      "dataclasses (@dataclass), datetime, functools (reduce, partial), pathlib, asyncio (run, gather, sleep), " +
-      "base64, binascii, os (path operations), sys, typing, unicodedata, random (seed, randint, choice, sample, shuffle, " +
-      "distributions), time (time, monotonic, sleep, strftime, strptime), copy (copy, deepcopy). " +
-      "Native values include complex numbers (1+2j) and Ellipsis. " +
+      "Execute pure Python 3.15 code in a safe, sub-millisecond Rust sandbox (Pydantic Monty). " +
+      "Variables, functions, classes, dataclasses, and imports persist across calls in the current session (stateful REPL). " +
+      "USE THIS TOOL FOR: mathematical & decimal calculations, statistics, combinatorial reasoning, algorithmic problem solving, " +
+      "data parsing/formatting (JSON, CSV, TOML, strings), regex testing, hashing, and async logic verification (asyncio.run / gather / create_task / wait). " +
+      "SUPPORTED SYNTAX: functions, closures, classes with inheritance, @dataclass, with context managers, match/case, f-strings, eval/exec, complex (1+2j), Decimal. " +
+      "SUPPORTED STDLIB: math, decimal, statistics, re, json, csv, tomllib, fnmatch, hashlib, base64, binascii, itertools, collections (deque, Counter, defaultdict, namedtuple), bisect, dataclasses, datetime, time, functools, pathlib, os (path ops), sys, typing, unicodedata, random, copy, asyncio, colorsys, keyword, stat, annotationlib. " +
       bridgeDocs +
+      mountDocs +
       "DO NOT USE THIS TOOL (USE 'bash' INSTEAD) FOR: " +
       "1) Third-party packages (numpy, pandas, requests, matplotlib, etc.). " +
-      "2) Unsupported stdlib modules: csv, string, heapq, hashlib, uuid, io, urllib, enum. " +
-      "3) Unsupported Python syntax: class inheritance (class Child(Parent)), method decorators (@property, @classmethod), " +
-      "generators ('yield'), 'match/case', or 'del' statement (use dict.pop() instead). " +
+      "2) Unsupported stdlib modules: io, heapq, string, textwrap, difflib, html, enum, uuid, urllib, contextlib, struct, logging, inspect, socket, subprocess, threading, zipfile, zlib. " +
+      "3) Unsupported syntax: generators ('yield'), 'del' statement (use dict.pop()), method decorators (@property/@classmethod/@staticmethod), super(), async for / async with, try*/except*, or subclassing built-in exceptions/native types. " +
       "4) Long waits: a single time.sleep()/asyncio.sleep() is capped at 5 s and returns early; use bash 'sleep' for real waits. " +
-      (bridgeEnabled
-        ? "5) Mutating host access (bash/edit/write) or network access."
+      (bridgeEnabled || mountMode
+        ? "5) Persistent host filesystem edits (bash/edit/write) or network access."
         : "5) Host filesystem or network access."),
     promptSnippet:
-      "Execute pure Python in a sub-millisecond isolated Rust sandbox (math, algorithms, regex, json, dataclasses, random, time, copy, asyncio)",
+      "Execute pure Python in a sub-millisecond isolated Rust sandbox (math, decimal, statistics, csv, tomllib, json, hashlib, re, dataclasses, classes, match/case, with, asyncio)",
     promptGuidelines: [
-      "Use python_sandbox as your instant scratchpad for mathematical calculations, combinatorial reasoning, string processing, and regex testing instead of mental calculations.",
+      "Use python_sandbox as your instant scratchpad for mathematical/decimal calculations, statistics, combinatorial reasoning, string/CSV/TOML/JSON parsing, and regex testing instead of mental calculations.",
       "Use python_sandbox instead of bash when executing pure Python algorithms without external dependencies (sub-millisecond execution, zero side effects, stateful REPL).",
-      "Use python_sandbox for asyncio, dataclasses, pathlib, json, itertools, collections, math, and re.",
-      "Do NOT use python_sandbox when you need third-party packages (numpy, pandas, requests) or host filesystem/network; use bash instead.",
-      "Use python_sandbox for random simulations, shuffling, and probability calculations (random), time/date conversions and formatting (time, datetime), and object cloning (copy.deepcopy).",
-      "In python_sandbox, remember: no class inheritance, no 'yield' generators, and no 'del' statement (use .pop() for dicts). Single sleeps are capped at 5 s and return early.",
+      "In python_sandbox, standard Python features work: classes with inheritance, match/case, with context managers, csv, hashlib, bisect, decimal, statistics, tomllib, and fnmatch.",
+      "Do NOT use python_sandbox when you need third-party packages (numpy, pandas, requests), unsupported stdlib (io, heapq, uuid, enum, urllib, struct, zipfile), or persistent host filesystem/network; use bash instead.",
+      "In python_sandbox, avoid 'yield' generators, 'del' (use dict.pop()), method decorators (@property/@classmethod/@staticmethod), super(), async for/with, and try*/except*. Single sleeps are capped at 5 s and return early.",
       ...(bridgeEnabled
         ? [
-            "Inside python_sandbox, bridge read-only pi tools (read/grep/find/ls) are callable with 'await' (e.g. 'await grep(\"TODO\")') — use python_sandbox loops to aggregate results across many files; intermediate output never enters context, only what the code prints.",
+            "Inside python_sandbox, bridge read-only pi tools (read/grep/find/ls) are callable with 'await' (including concurrently via 'await asyncio.gather(...)') — use python_sandbox loops to aggregate results across many files; intermediate output never enters context, only what the code prints.",
             "For single one-off lookups prefer direct grep/read tools; prefer python_sandbox bridged tools when you need to filter, count, or combine results from many calls.",
+          ]
+        : []),
+      ...(mountMode
+        ? [
+            mountMode === "overlay"
+              ? "Inside python_sandbox, /workspace is mounted in overlay mode (default cwd): you can read/import project files and write temporary files in-memory without touching host disk."
+              : "Inside python_sandbox, /workspace is mounted read-only (default cwd): you can read/import project files via open()/pathlib directly.",
           ]
         : []),
     ],
@@ -548,8 +624,8 @@ export default function montySandboxExtension(pi: ExtensionAPI) {
     parameters: Type.Object({
       code: Type.String({
         description:
-          "Pure Python snippet. Supported stdlib: math, re, json, itertools, collections, dataclasses, datetime, functools, pathlib, asyncio, base64, binascii, sys, typing, unicodedata, random, time, copy. " +
-          "No external packages (no numpy/pandas), no csv/heapq/hashlib/uuid/io/urllib/enum, no class inheritance, no yield, no del. Single sleeps are capped at 5 s.",
+          "Pure Python 3.15 snippet. Supports classes/inheritance, with, match/case, and stdlib: math, decimal, statistics, re, json, csv, tomllib, fnmatch, hashlib, bisect, itertools, collections, dataclasses, datetime, time, functools, pathlib, asyncio, random, copy. " +
+          "No third-party packages, no io/heapq/uuid/enum/urllib/struct/zipfile, no yield/del/@property/super()/async for. Single sleeps are capped at 5 s.",
       }),
       timeout_ms: Type.Optional(
         Type.Integer({
@@ -610,7 +686,7 @@ export default function montySandboxExtension(pi: ExtensionAPI) {
             },
           })
         : undefined;
-      const mount = mountWorkspace ? getWorkspaceMount() : undefined;
+      const mount = getWorkspaceMount();
 
       try {
         const timeoutPromise = new Promise<never>((_, reject) => {
@@ -689,6 +765,8 @@ export default function montySandboxExtension(pi: ExtensionAPI) {
           err instanceof SandboxTimeoutError ||
           err instanceof SandboxUserAbortError ||
           err instanceof MontyCrashedError ||
+          err instanceof MontyConfigurationError ||
+          err instanceof ProtocolError ||
           (err instanceof MontyRuntimeError &&
             (err.exception?.typeName === "MemoryError" ||
               err.exception?.typeName === "TimeoutError"));
@@ -724,27 +802,39 @@ export default function montySandboxExtension(pi: ExtensionAPI) {
         if (
           errTypeName === "ModuleNotFoundError" ||
           innerMsg.includes("No module named") ||
-          innerMsg.includes("unresolved-import")
+          innerMsg.includes("unresolved-import") ||
+          innerMsg.includes("import-not-found")
         ) {
           actionableHint =
-            "\n[Monty Hint]: External packages (numpy, pandas, requests) and unsupported stdlib modules (csv, string, heapq, hashlib, uuid, io, urllib, enum) are not available in python_sandbox. Supported stdlib includes random, time, copy, math, re, json, itertools, collections, datetime, functools, pathlib, asyncio. Use the 'bash' tool if you need anything else.";
-        } else if (
-          innerMsg.includes("class inheritance and metaclasses") ||
-          innerMsg.includes("Class inheritance is not supported")
-        ) {
-          actionableHint =
-            "\n[Monty Hint]: Class inheritance (class Child(Parent)) is not supported in Monty. Use flat classes, dataclasses, or plain functions.";
+            "\n[Monty Hint]: External packages (numpy, pandas, requests) and unsupported stdlib modules (io, heapq, string, textwrap, difflib, html, enum, uuid, urllib, contextlib, struct, logging, inspect, socket, subprocess, threading, zipfile, zlib) are not available in python_sandbox. Supported stdlib includes math, decimal, statistics, re, json, csv, tomllib, fnmatch, hashlib, base64, binascii, bisect, itertools, collections, dataclasses, datetime, time, functools, pathlib, asyncio, random, copy, colorsys, keyword, stat. Use the 'bash' tool if you need anything else.";
         } else if (innerMsg.includes("yield expressions")) {
           actionableHint =
-            "\n[Monty Hint]: Generator functions ('yield') are not supported in Monty. Return a materialized list or iterate with for/while.";
+            "\n[Monty Hint]: Generator functions ('yield') are not supported in Monty 1.7. Return a materialized list or iterate with for/while.";
         } else if (
           innerMsg.includes("does not yet support the 'del' statement")
         ) {
           actionableHint =
-            "\n[Monty Hint]: The 'del' statement is not supported in Monty. Use dict.pop(key) or reassign variables.";
+            "\n[Monty Hint]: The 'del' statement is not supported in Monty 1.7. Use dict.pop(key) or reassign variables.";
         } else if (innerMsg.includes("method decorators")) {
           actionableHint =
-            "\n[Monty Hint]: Method decorators (@property, @classmethod, @staticmethod) are not supported in Monty. Use standard methods or functions.";
+            "\n[Monty Hint]: Method decorators (@property, @classmethod, @staticmethod) are not supported in Monty 1.7. Use standard methods or functions.";
+        } else if (
+          errTypeName === "NotImplementedError" &&
+          /async\s+(for|with|comprehension|generator)/i.test(innerMsg)
+        ) {
+          actionableHint =
+            "\n[Monty Hint]: Async iterators/context managers ('async for', 'async with', async generators/comprehensions) are not supported in Monty. Use standard 'await' with 'asyncio.gather' or regular loops.";
+        } else if (
+          errTypeName === "NotImplementedError" &&
+          /except\*|exception group/i.test(innerMsg)
+        ) {
+          actionableHint =
+            "\n[Monty Hint]: Exception groups ('try*' / 'except*') are not supported in Monty. Use standard 'try' / 'except' blocks.";
+        } else if (
+          /cannot subclass|subclass.*native|builtin.*subclass/i.test(innerMsg)
+        ) {
+          actionableHint =
+            "\n[Monty Hint]: Subclassing built-in exceptions or native types is not supported in Monty. Raise built-in exceptions (ValueError, RuntimeError, etc.) or inherit from Python-defined classes.";
         }
 
         if (actionableHint) {

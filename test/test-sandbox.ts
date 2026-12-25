@@ -1,8 +1,11 @@
+import { existsSync } from "node:fs";
 import montySandboxExtension, {
   formatResult,
   wrapPiTool,
   describeBridgeCall,
   envFlag,
+  parseMountMode,
+  mapHostErrorToPythonName,
   type BridgeTool,
 } from "../extensions/monty-sandbox.ts";
 import type {
@@ -67,6 +70,8 @@ async function runTests() {
     [marker("Complex", { real: 0, imag: 5 }), "5j"],
     [marker("Complex", { real: 0, imag: -5 }), "-5j"],
     [marker("Complex", { real: 5, imag: 0 }), "(5+0j)"],
+    [marker("Decimal", { value: "1.20" }), "Decimal('1.20')"],
+    [marker("Decimal", { value: "NaN" }), "Decimal('NaN')"],
     [marker("Ellipsis"), "..."],
     [marker("NotImplemented"), "NotImplemented"],
     [
@@ -121,10 +126,7 @@ async function runTests() {
       'ValueError("boom")',
     ],
     [marker("Type", { value: "int" }), "<class 'int'>"],
-    [
-      marker("Type", { classType: { name: "Point" } }),
-      "<class 'Point'>",
-    ],
+    [marker("Type", { classType: { name: "Point" } }), "<class 'Point'>"],
     [marker("BuiltinFunction", { value: "len" }), "<built-in function len>"],
     [
       marker("FileHandle", { path: "/a.txt", mode: "r" }),
@@ -366,31 +368,31 @@ async function runTests() {
   try {
     await registeredTool.execute(
       "call-hint-2",
-      { code: "d = {1: 2}\ndel d[1]" },
+      { code: "async def f(xs):\n    async for x in xs:\n        pass" },
       undefined,
       undefined,
       mockContext,
     );
-    throw new Error("del statement should fail!");
+    throw new Error("async for should fail!");
   } catch (err: any) {
-    console.log("Del hint caught:", err.message);
-    if (!err.message.includes("[Monty Hint]: The 'del' statement")) {
-      throw new Error("Missing Monty hint for del statement!");
+    console.log("Async-for hint caught:", err.message);
+    if (!err.message.includes("[Monty Hint]: Async iterators")) {
+      throw new Error(`Missing Monty hint for async for: ${err.message}`);
     }
   }
   try {
     await registeredTool.execute(
       "call-hint-3",
-      { code: "import hashlib" },
+      { code: "import uuid" },
       undefined,
       undefined,
       mockContext,
     );
-    throw new Error("import hashlib should fail!");
+    throw new Error("import uuid should fail!");
   } catch (err: any) {
     console.log("Import hint caught:", err.message);
-    if (!err.message.includes("Supported stdlib includes random")) {
-      throw new Error("Missing Monty hint for unsupported stdlib module!");
+    if (!err.message.includes("Supported stdlib includes math, decimal")) {
+      throw new Error(`Missing Monty hint for unsupported stdlib module: ${err.message}`);
     }
   }
   console.log("✓ Monty actionable hints passed.");
@@ -479,8 +481,7 @@ async function runTests() {
   const resCopy = await registeredTool.execute(
     "call-copy",
     {
-      code:
-        "import copy\nmatrix = [[1, 2], [3, 4]]\nclone = copy.deepcopy(matrix)\nclone[1][0] = 99\nmatrix[1][0] == 3",
+      code: "import copy\nmatrix = [[1, 2], [3, 4]]\nclone = copy.deepcopy(matrix)\nclone[1][0] = 99\nmatrix[1][0] == 3",
     },
     undefined,
     undefined,
@@ -538,6 +539,73 @@ async function runTests() {
   }
   console.log("✓ asyncio.sleep passed.");
 
+  // 12g. Monty 1.7 stdlib: decimal, csv, hashlib, bisect, statistics, tomllib, fnmatch
+  const resStdlib17 = await registeredTool.execute(
+    "call-stdlib-17",
+    {
+      code:
+        "import bisect, csv, fnmatch, hashlib, statistics, tomllib\n" +
+        "from decimal import Decimal\n" +
+        'rows = list(csv.reader(["a,b", "1,2", "3,4"]))\n' +
+        'h = hashlib.sha256(b"monty").hexdigest()[:8]\n' +
+        "pos = bisect.bisect_left([1, 3, 5, 9], 5)\n" +
+        "med = statistics.median([1, 3, 5])\n" +
+        'cfg = tomllib.loads(\'name = "pi"\\nver = 4\')\n' +
+        'matched = fnmatch.fnmatch("sandbox.ts", "*.ts")\n' +
+        'assert len(rows) == 3 and len(h) == 8 and pos == 2 and med == 3 and cfg["ver"] == 4 and matched\n' +
+        'Decimal("1.20") + Decimal("0.05")',
+    },
+    undefined,
+    undefined,
+    mockContext,
+  );
+  const textStdlib17 = getText(resStdlib17);
+  console.log("Result stdlib 1.7:", textStdlib17);
+  if (!textStdlib17.includes("--> Decimal('1.25')")) {
+    throw new Error(`Monty 1.7 stdlib/Decimal failed: ${textStdlib17}`);
+  }
+  console.log("✓ Monty 1.7 stdlib & Decimal passed.");
+
+  // 12h. Monty 1.7 syntax: inheritance, match/case, with context manager, eval
+  const resSyntax17 = await registeredTool.execute(
+    "call-syntax-17",
+    {
+      code:
+        "class Base:\n" +
+        "    def __init__(self, v: int):\n" +
+        "        self.v = v\n" +
+        "    def double(self) -> int:\n" +
+        "        return self.v * 2\n" +
+        "class Child(Base):\n" +
+        "    pass\n" +
+        "class Box:\n" +
+        "    def __init__(self):\n" +
+        "        self.closed = False\n" +
+        "    def __enter__(self):\n" +
+        "        return self\n" +
+        "    def __exit__(self, *args):\n" +
+        "        self.closed = True\n" +
+        "        return False\n" +
+        "with Box() as b:\n" +
+        "    pass\n" +
+        "match Child(21).double():\n" +
+        "    case 42:\n" +
+        "        matched = True\n" +
+        "    case _:\n" +
+        "        matched = False\n" +
+        '(eval("1 + 2"), b.closed, matched)',
+    },
+    undefined,
+    undefined,
+    mockContext,
+  );
+  const textSyntax17 = getText(resSyntax17);
+  console.log("Result syntax 1.7:", textSyntax17);
+  if (!textSyntax17.includes("(3, True, True)")) {
+    throw new Error(`Monty 1.7 syntax failed: ${textSyntax17}`);
+  }
+  console.log("✓ Monty 1.7 syntax (inheritance/match/with/eval) passed.");
+
   console.log("\n=== 13. Testing Session Shutdown Cleanup ===");
   if (shutdownHandler) {
     await shutdownHandler();
@@ -558,6 +626,29 @@ async function runTests() {
   if (envFlag("PI_MONTY_BRIDGE")) throw new Error("envFlag unset failed");
   process.env.PI_MONTY_BRIDGE = savedEnv!;
   console.log("✓ envFlag passed.");
+
+  // parseMountMode
+  if (parseMountMode(undefined) !== null) throw new Error("parseMountMode(undefined) failed");
+  if (parseMountMode("0") !== null) throw new Error("parseMountMode('0') failed");
+  if (parseMountMode("read-write") !== null) throw new Error("parseMountMode('read-write') must be rejected");
+  if (parseMountMode("1") !== "read-only") throw new Error("parseMountMode('1') failed");
+  if (parseMountMode("ro") !== "read-only") throw new Error("parseMountMode('ro') failed");
+  if (parseMountMode("read-only") !== "read-only") throw new Error("parseMountMode('read-only') failed");
+  if (parseMountMode("overlay") !== "overlay") throw new Error("parseMountMode('overlay') failed");
+  if (parseMountMode(" OVERLAY ") !== "overlay") throw new Error("parseMountMode(' OVERLAY ') failed");
+  console.log("✓ parseMountMode passed.");
+
+  // mapHostErrorToPythonName
+  if (mapHostErrorToPythonName({ code: "ENOENT", message: "missing" }) !== "FileNotFoundError") {
+    throw new Error("mapHostErrorToPythonName ENOENT failed");
+  }
+  if (mapHostErrorToPythonName(new Error("EACCES: permission denied")) !== "PermissionError") {
+    throw new Error("mapHostErrorToPythonName EACCES failed");
+  }
+  if (mapHostErrorToPythonName(new Error("EISDIR: illegal operation")) !== "IsADirectoryError") {
+    throw new Error("mapHostErrorToPythonName EISDIR failed");
+  }
+  console.log("✓ mapHostErrorToPythonName passed.");
 
   // describeBridgeCall
   const log1 = describeBridgeCall("grep", ["TODO"], { path: "src", limit: 5 });
@@ -623,26 +714,29 @@ async function runTests() {
   if (r3 !== "path_is_map:true")
     throw new Error(`Map positional handling failed: ${r3}`);
 
-  // конфликт positional+kwargs
+  // конфликт positional+kwargs -> TypeError
   try {
     await w("a.txt", { path: "b.txt" });
     throw new Error("kwargs conflict should throw!");
   } catch (e: any) {
-    if (!e.message.includes("got multiple values for argument 'path'")) {
-      throw new Error(`conflict detection failed: ${e.message}`);
+    if (
+      e.name !== "TypeError" ||
+      !e.message.includes("got multiple values for argument 'path'")
+    ) {
+      throw new Error(`conflict detection failed: ${e.name}: ${e.message}`);
     }
   }
 
-  // слишком много positional
+  // слишком много positional -> TypeError
   try {
     await w("a", 1, 2, 3);
     throw new Error("too many args should throw!");
   } catch (e: any) {
-    if (!e.message.includes("takes at most"))
-      throw new Error(`arity check failed: ${e.message}`);
+    if (e.name !== "TypeError" || !e.message.includes("takes at most"))
+      throw new Error(`arity check failed: ${e.name}: ${e.message}`);
   }
 
-  // host-ошибка -> обёрнутая ошибка
+  // host-ошибка -> обёрнутая ошибка (+ маппинг ENOENT -> FileNotFoundError)
   const errTool: BridgeTool = {
     ...fakeTool,
     name: "failing",
@@ -656,6 +750,23 @@ async function runTests() {
   } catch (e: any) {
     if (!e.message.includes("failing() failed: disk exploded")) {
       throw new Error(`error wrapping failed: ${e.message}`);
+    }
+  }
+  const enoentTool: BridgeTool = {
+    ...fakeTool,
+    name: "missing_file",
+    execute: async () => {
+      const err: NodeJS.ErrnoException = new Error("ENOENT: no such file or directory");
+      err.code = "ENOENT";
+      throw err;
+    },
+  };
+  try {
+    await wrapPiTool(enoentTool)("nope.txt");
+    throw new Error("ENOENT error should throw!");
+  } catch (e: any) {
+    if (e.name !== "FileNotFoundError") {
+      throw new Error(`ENOENT mapping failed: expected FileNotFoundError, got ${e.name}`);
     }
   }
 
@@ -690,23 +801,25 @@ async function runTests() {
   const desc2: string = registeredTool2.description;
   if (!desc2.includes("BRIDGED READ-ONLY HOST TOOLS"))
     throw new Error("bridge docs missing from description");
-  if (!desc2.includes("Mutating host access"))
-    throw new Error("description point 4 not adapted for bridge");
+  if (!desc2.includes("WORKSPACE MOUNT (READ-ONLY)"))
+    throw new Error("mount docs missing from description");
+  if (!desc2.includes("Persistent host filesystem edits"))
+    throw new Error("description point 5 not adapted for bridge/mount");
   if (registeredTool2.promptGuidelines.length !== 8) {
     throw new Error(
-      `expected 8 guidelines with bridge on, got ${registeredTool2.promptGuidelines.length}`,
+      `expected 8 guidelines with bridge+mount on, got ${registeredTool2.promptGuidelines.length}`,
     );
   }
-  console.log("✓ bridge description/guidelines passed.");
+  console.log("✓ bridge+mount description/guidelines passed.");
 
-  // Реальный grep внутри песочницы + агрегация
+  // Реальный параллельный asyncio.gather по бриджу (streamAsyncCalls) + агрегация
   const upd: any[] = [];
   const res = await registeredTool2.execute(
     "bridge-e2e-1",
     {
       code:
-        'a = await grep("pyreset")\n' +
-        'b = await grep("MontyTyping")\n' +
+        "import asyncio\n" +
+        'a, b = await asyncio.gather(grep("pyreset"), grep("MontyTyping"))\n' +
         "total = len(a.splitlines()) + len(b.splitlines())\n" +
         'print(f"matches: {total}")\n' +
         "total",
@@ -723,14 +836,36 @@ async function runTests() {
   if (!upd.some((u) => String(getText(u)).includes("[bridge] grep("))) {
     throw new Error("[bridge] log lines missing from stream");
   }
-  console.log("✓ bridge grep e2e passed.");
+  console.log("✓ bridge concurrent asyncio.gather e2e passed.");
 
-  // Read-only маунт /workspace: чтение работает, запись запрещена
+  // Перехват типизированного FileNotFoundError из бриджа внутри Python
+  const resBridgeErr = await registeredTool2.execute(
+    "bridge-e2e-err",
+    {
+      code:
+        "try:\n" +
+        '    await read("__nonexistent_file_for_monty_test__.txt")\n' +
+        '    outcome = "unexpected"\n' +
+        "except FileNotFoundError:\n" +
+        '    outcome = "caught_fnf"\n' +
+        "outcome",
+    },
+    undefined,
+    undefined,
+    mockContext,
+  );
+  const textBridgeErr = getText(resBridgeErr);
+  if (!textBridgeErr.includes('--> "caught_fnf"')) {
+    throw new Error(`bridge FileNotFoundError catch failed: ${textBridgeErr}`);
+  }
+  console.log("✓ bridge typed FileNotFoundError catch passed.");
+
+  // Read-only маунт /workspace: контекстный менеджер with open(...) работает, запись запрещена
   const resMount = await registeredTool2.execute(
     "bridge-e2e-2",
     {
       code:
-        'a = open("/workspace/README.md").read()\n' +
+        'with open("/workspace/README.md") as f:\n    a = f.read()\n' +
         'print("read ok:", "pi-monty-sandbox" in a)\n' +
         'try:\n    open("/workspace/evil.txt", "w").write("no")\n    print("WRITE ALLOWED!")\nexcept OSError as e:\n    print("write denied:", type(e).__name__)',
     },
@@ -774,7 +909,70 @@ async function runTests() {
   if (shutdown2.length > 0) await shutdown2[0]();
   console.log("✓ bridge shutdown cleanup passed.");
 
-  console.log("\n🎉 ALL 15 TEST SUITES PASSED SUCCESSFULLY!");
+  console.log(
+    "\n=== 16. Testing Overlay Workspace Mount E2E (PI_MONTY_MOUNT_WORKSPACE=overlay) ===",
+  );
+  process.env.PI_MONTY_MOUNT_WORKSPACE = "overlay";
+  let registeredTool3: any = null;
+  const shutdownHandlers3: Array<() => Promise<void>> = [];
+  montySandboxExtension({
+    registerTool: (def: any) => {
+      registeredTool3 = def;
+    },
+    registerCommand: () => {},
+    on: (event: string, handler: any) => {
+      if (event === "session_shutdown") shutdownHandlers3.push(handler);
+    },
+  } as unknown as ExtensionAPI);
+  delete process.env.PI_MONTY_MOUNT_WORKSPACE;
+  if (!registeredTool3) throw new Error("overlay tool not registered");
+  if (!registeredTool3.description.includes("WORKSPACE MOUNT (OVERLAY)")) {
+    throw new Error("overlay mount docs missing from description");
+  }
+
+  const probeName = "__monty_overlay_probe__.txt";
+  const resOverlayWrite = await registeredTool3.execute(
+    "overlay-e2e-1",
+    {
+      code:
+        `with open("/workspace/${probeName}", "w") as f:\n` +
+        '    f.write("in-memory-only")\n' +
+        `with open("/workspace/${probeName}") as f:\n` +
+        "    content = f.read()\n" +
+        "content",
+    },
+    undefined,
+    undefined,
+    mockContext,
+  );
+  const textOverlayWrite = getText(resOverlayWrite);
+  if (!textOverlayWrite.includes('--> "in-memory-only"')) {
+    throw new Error(`overlay write/read failed: ${textOverlayWrite}`);
+  }
+  if (existsSync(probeName)) {
+    throw new Error("SECURITY VIOLATION: overlay write leaked to host disk!");
+  }
+
+  // После reset_session overlay сбрасывается
+  const resOverlayReset = await registeredTool3.execute(
+    "overlay-e2e-2",
+    {
+      reset_session: true,
+      code:
+        "from pathlib import Path\n" +
+        `Path("/workspace/${probeName}").exists()`,
+    },
+    undefined,
+    undefined,
+    mockContext,
+  );
+  if (!getText(resOverlayReset).includes("--> False")) {
+    throw new Error(`overlay did not reset on reset_session: ${getText(resOverlayReset)}`);
+  }
+  if (shutdownHandlers3.length > 0) await shutdownHandlers3[0]();
+  console.log("✓ overlay workspace mount & reset passed.");
+
+  console.log("\n🎉 ALL 16 TEST SUITES PASSED SUCCESSFULLY!");
 }
 
 runTests().catch((err) => {
