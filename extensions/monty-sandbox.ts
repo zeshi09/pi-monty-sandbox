@@ -105,14 +105,29 @@ function buildActionableHint(
   if (innerMsg.includes("Name `super` used when not defined")) {
     return "\n[Monty Hint]: super() is not available in Monty 1.7. Call the parent method directly, e.g. Base.__init__(self, ...).";
   }
+  if (
+    /Name `(globals|dir|vars|compile|__import__)` used when not defined/.test(
+      innerMsg,
+    )
+  ) {
+    return "\n[Monty Hint]: globals(), dir(), vars(), compile(), and __import__() are not available in Monty. Use locals() to inspect defined variables in the current scope (e.g. `'var' in locals()`).";
+  }
+  if (
+    innerMsg.includes("method decorators") ||
+    /Name `(classmethod|staticmethod|property)` used when not defined/.test(
+      innerMsg,
+    )
+  ) {
+    return "\n[Monty Hint]: Method decorators (@property, @classmethod, @staticmethod) are not supported in Monty 1.7. Use standard methods or functions.";
+  }
+  if (innerMsg.includes("Name `bytearray` used when not defined")) {
+    return "\n[Monty Hint]: bytearray is not available in Monty 1.7. Use bytes or a list of ints instead.";
+  }
   if (innerMsg.includes("yield expressions")) {
     return "\n[Monty Hint]: Generator functions ('yield') are not supported in Monty 1.7. Return a materialized list or iterate with for/while.";
   }
   if (innerMsg.includes("does not yet support the 'del' statement")) {
     return "\n[Monty Hint]: The 'del' statement is not supported in Monty 1.7. Use dict.pop(key) or reassign variables.";
-  }
-  if (innerMsg.includes("method decorators")) {
-    return "\n[Monty Hint]: Method decorators (@property, @classmethod, @staticmethod) are not supported in Monty 1.7. Use standard methods or functions.";
   }
   if (
     errTypeName === "NotImplementedError" &&
@@ -131,6 +146,19 @@ function buildActionableHint(
   }
   if (/coroutine|was never awaited/i.test(innerMsg)) {
     return "\n[Monty Hint]: Bridged tools (read/grep/find/ls) and async functions return coroutines — call them with 'await' (e.g. 'await read(\"README.md\")').";
+  }
+  if (
+    innerMsg.includes("invalid-argument-type") &&
+    innerMsg.includes("Decimal") &&
+    innerMsg.includes("float")
+  ) {
+    return "\n[Monty Hint]: Monty's type stubs for math/statistics expect float rather than Decimal. Convert with float(x) before passing to math/statistics functions.";
+  }
+  if (
+    err instanceof MontyTypingError &&
+    innerMsg.includes("unresolved-reference")
+  ) {
+    return "\n[Monty Hint]: Static type checking runs before execution, so referencing an undefined variable (even inside try/except NameError) fails. Check variable existence with `'name' in locals()`.";
   }
   return "";
 }
@@ -282,7 +310,7 @@ export default function montySandboxExtension(pi: ExtensionAPI) {
       "Pass large JSON objects or raw strings via the `data` parameter (injected as global `DATA`) instead of embedding escaped literals inside `code`.",
       "In python_sandbox, standard Python features work: classes with inheritance, match/case, with context managers, csv, hashlib, bisect, decimal, statistics, tomllib, and fnmatch.",
       "Do NOT use python_sandbox when you need third-party packages (numpy, pandas, requests), unsupported stdlib (io, heapq, uuid, enum, urllib, struct, zipfile), or persistent host filesystem/network; use bash instead.",
-      "In python_sandbox, avoid 'yield' generators, 'del' (use dict.pop()), method decorators (@property/@classmethod/@staticmethod), super(), async for/with, and try*/except*. Single sleeps are capped at 5 s and return early.",
+      "In python_sandbox, avoid 'yield' generators, 'del' (use dict.pop()), method decorators (@property/@classmethod/@staticmethod), super() (call Base.method(self, ...)), globals()/dir() (use locals()), bytearray, async for/with, and try*/except*. Single sleeps are capped at 5 s and return early.",
       ...(bridgeEnabled
         ? [
             "Inside python_sandbox, bridge read-only pi tools (read/grep/find/ls) are callable with 'await' (including concurrently via 'await asyncio.gather(...)') — use python_sandbox loops to aggregate results across many files; intermediate output never enters context, only what the code prints.",

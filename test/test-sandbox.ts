@@ -492,6 +492,48 @@ async function runTests() {
       throw new Error(`Missing Monty hint for unsupported stdlib module: ${err.message}`);
     }
   }
+  try {
+    await registeredTool.execute(
+      "call-hint-4",
+      { code: '"x" in globals()' },
+      undefined,
+      undefined,
+      mockContext,
+    );
+    throw new Error("globals() should fail!");
+  } catch (err: any) {
+    if (!err.message.includes("Use locals()")) {
+      throw new Error(`Missing Monty hint for globals(): ${err.message}`);
+    }
+  }
+  try {
+    await registeredTool.execute(
+      "call-hint-5",
+      { code: "from decimal import Decimal\nimport statistics\nstatistics.median([Decimal('1.0')])" },
+      undefined,
+      undefined,
+      mockContext,
+    );
+    throw new Error("statistics.median(Decimal) should fail!");
+  } catch (err: any) {
+    if (!err.message.includes("expect float rather than Decimal")) {
+      throw new Error(`Missing Monty hint for Decimal/statistics: ${err.message}`);
+    }
+  }
+  try {
+    await registeredTool.execute(
+      "call-hint-6",
+      { code: "nonexistent_var_xyz" },
+      undefined,
+      undefined,
+      mockContext,
+    );
+    throw new Error("unresolved-reference should fail!");
+  } catch (err: any) {
+    if (!err.message.includes("'name' in locals()")) {
+      throw new Error(`Missing Monty hint for unresolved-reference: ${err.message}`);
+    }
+  }
   console.log("✓ Monty actionable hints passed.");
 
   console.log("\n=== 11. Testing /pyreset, /pysnap & /pyrestore Commands ===");
