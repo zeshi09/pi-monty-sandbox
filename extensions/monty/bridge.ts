@@ -149,7 +149,12 @@ export function createBridgeLimiter(
 
 function isPlainKwargsObject(val: unknown): val is Record<string, unknown> {
   if (val === null || typeof val !== "object") return false;
-  if ((val as object).constructor !== Object) return false;
+  // Python dict как позиционный аргумент приходит как JS Map — это не kwargs
+  if (val instanceof Map) return false;
+  // Monty 1.7+ отдаёт kwargs как объект с null-прототипом (Object.create(null)),
+  // поэтому проверяем прототип, а не `constructor === Object`
+  const proto = Object.getPrototypeOf(val);
+  if (proto !== Object.prototype && proto !== null) return false;
   // Маркеры типов Monty (Decimal, Complex, DateTime и т.д.) — позиционные значения, не kwargs
   if (Object.hasOwn(val, "__monty_type__")) return false;
   return true;
