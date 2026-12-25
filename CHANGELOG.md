@@ -3,7 +3,7 @@
 ## 0.5.1
 
 - Expanded `[Monty Hint]` self-healing diagnostics for `globals()`/`dir()`/`vars()` (suggesting `locals()`), static `unresolved-reference` variable checks (`'name' in locals()`), `Decimal` vs `float` in `math`/`statistics`, `classmethod`/`staticmethod`/`property`, and `bytearray`.
-- Updated `promptGuidelines` with `Base.method(self, ...)`, `locals()`, and `bytearray` guidance.
+- Reworked `promptSnippet`, `promptGuidelines`, and `description` to be trigger-first and concise so LLMs naturally pick `python_sandbox` for exact `Decimal` math, statistics, CSV/TOML/regex parsing, Python verification, and stateful multi-turn work over mental math, `bash`, or stateless JS scripts.
 
 ## 0.5.0
 

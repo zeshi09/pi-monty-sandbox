@@ -1078,9 +1078,9 @@ async function runTests() {
     throw new Error("mount docs missing from description");
   if (!desc2.includes("Persistent host filesystem edits"))
     throw new Error("description point 5 not adapted for bridge/mount");
-  if (registeredTool2.promptGuidelines.length !== 9) {
+  if (registeredTool2.promptGuidelines.length !== 7) {
     throw new Error(
-      `expected 9 guidelines with bridge+mount on, got ${registeredTool2.promptGuidelines.length}`,
+      `expected 7 guidelines with bridge+mount on, got ${registeredTool2.promptGuidelines.length}`,
     );
   }
   console.log("✓ bridge+mount description/guidelines passed.");

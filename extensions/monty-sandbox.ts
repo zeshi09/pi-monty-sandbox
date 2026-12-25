@@ -286,31 +286,33 @@ export default function montySandboxExtension(pi: ExtensionAPI) {
     name: "python_sandbox",
     label: "Safe Python Sandbox (Monty)",
     description:
-      "Execute pure Python 3.15 code in a safe, sub-millisecond Rust sandbox (Pydantic Monty). " +
-      "Variables, functions, classes, dataclasses, and imports persist across calls in the current session (stateful REPL). " +
-      "USE THIS TOOL FOR: mathematical & decimal calculations, statistics, combinatorial reasoning, algorithmic problem solving, " +
-      "data parsing/formatting (JSON, CSV, TOML, strings), regex testing, hashing, and async logic verification (asyncio.run / gather / create_task / wait). " +
-      "SUPPORTED SYNTAX: functions, closures, classes with inheritance, @dataclass, with context managers, match/case, f-strings, eval/exec, complex (1+2j), Decimal. " +
-      "SUPPORTED STDLIB: math, decimal, statistics, re, json, csv, tomllib, fnmatch, hashlib, base64, binascii, itertools, collections (deque, Counter, defaultdict, namedtuple), bisect, dataclasses, datetime, time, functools, pathlib, os (path ops), sys, typing, unicodedata, random, copy, asyncio, colorsys, keyword, stat, annotationlib. " +
+      "Stateful Python 3.15 scratchpad running in a sub-millisecond isolated Rust sandbox (Pydantic Monty). " +
+      "Variables, functions, classes, and imports persist across calls in the same session.\n" +
+      "WHEN TO USE: " +
+      "exact math & financial Decimal arithmetic (no JS float drift), statistics, date/time calculations, combinatorics, " +
+      "verifying algorithms or Python snippets, testing regexes, hashing, parsing/transforming JSON/CSV/TOML/strings, " +
+      "async logic (asyncio.run/gather/create_task/wait), or any multi-step calculation that benefits from a persistent REPL. " +
+      "Pass large JSON/strings via the `data` parameter (bound as global `DATA`) to avoid escaping issues.\n" +
+      "CAPABILITIES: " +
+      "functions, closures, classes with inheritance (call Base.method(self, ...) instead of super()), @dataclass, with, match/case, f-strings, eval/exec, complex, Decimal, locals(). " +
+      "Stdlib: math, decimal, statistics, re, json, csv, tomllib, fnmatch, hashlib, base64, binascii, itertools, collections (deque, Counter, defaultdict, namedtuple), bisect, dataclasses, datetime, time, functools, pathlib, os (path ops), sys, typing, unicodedata, random, copy, asyncio, colorsys, keyword, stat, annotationlib." +
       bridgeDocs +
       mountDocs +
-      "DO NOT USE THIS TOOL (USE 'bash' INSTEAD) FOR: " +
-      "1) Third-party packages (numpy, pandas, requests, matplotlib, etc.). " +
-      "2) Unsupported stdlib modules: io, heapq, string, textwrap, difflib, html, enum, uuid, urllib, contextlib, struct, logging, inspect, socket, subprocess, threading, zipfile, zlib. " +
-      "3) Unsupported syntax: generators ('yield'), 'del' statement (use dict.pop()), method decorators (@property/@classmethod/@staticmethod), super(), async for / async with, try*/except*, or subclassing built-in exceptions/native types. " +
-      "4) Long waits: a single time.sleep()/asyncio.sleep() is capped at 5 s and returns early; use bash 'sleep' for real waits. " +
+      "\nAVOID (USE 'bash' INSTEAD): " +
+      "1) Third-party packages (numpy, pandas, requests, matplotlib). " +
+      "2) Unavailable stdlib: io, heapq, string, textwrap, difflib, html, enum, uuid, urllib, contextlib, struct, logging, inspect, socket, subprocess, threading, zipfile, zlib. " +
+      "3) Unsupported syntax: yield generators, del (use dict.pop()), @property/@classmethod/@staticmethod, super(), globals()/dir() (use locals()), bytearray, async for/with, try*/except*, or subclassing built-in exceptions. " +
+      "4) Real waits: single sleep is capped at 5 s and returns early. " +
       (bridgeEnabled || mountMode
         ? "5) Persistent host filesystem edits (bash/edit/write) or network access."
         : "5) Host filesystem or network access."),
     promptSnippet:
-      "Execute pure Python in a sub-millisecond isolated Rust sandbox (math, decimal, statistics, csv, tomllib, json, hashlib, re, dataclasses, classes, match/case, with, asyncio)",
+      "Stateful Python 3.15 scratchpad (~1ms, isolated): use for exact math/Decimal, statistics, date/time, regex & Python code verification, CSV/TOML/JSON parsing, and multi-turn calculations instead of mental math or bash",
     promptGuidelines: [
-      "Use python_sandbox as your instant scratchpad for mathematical/decimal calculations, statistics, combinatorial reasoning, string/CSV/TOML/JSON parsing, and regex testing instead of mental calculations.",
-      "Use python_sandbox instead of bash when executing pure Python algorithms without external dependencies (sub-millisecond execution, zero side effects, stateful REPL).",
-      "Pass large JSON objects or raw strings via the `data` parameter (injected as global `DATA`) instead of embedding escaped literals inside `code`.",
-      "In python_sandbox, standard Python features work: classes with inheritance, match/case, with context managers, csv, hashlib, bisect, decimal, statistics, tomllib, and fnmatch.",
-      "Do NOT use python_sandbox when you need third-party packages (numpy, pandas, requests), unsupported stdlib (io, heapq, uuid, enum, urllib, struct, zipfile), or persistent host filesystem/network; use bash instead.",
-      "In python_sandbox, avoid 'yield' generators, 'del' (use dict.pop()), method decorators (@property/@classmethod/@staticmethod), super() (call Base.method(self, ...)), globals()/dir() (use locals()), bytearray, async for/with, and try*/except*. Single sleeps are capped at 5 s and return early.",
+      "Prefer python_sandbox over mental math for any non-trivial calculation, financial Decimal arithmetic, statistics, date/time math, combinatorics, or regex/algorithm verification.",
+      "Prefer python_sandbox over bash (and over stateless JS scripts) for pure Python logic, exact Decimal math, CSV/TOML parsing, verifying Python code, or multi-turn stateful REPL work; pass large JSON/text via `data` (bound as `DATA`).",
+      "Use bash instead of python_sandbox when you need third-party packages (numpy/pandas/requests), unavailable stdlib (io/heapq/uuid/enum/urllib/zipfile), network access, real sleeps > 5 s, or persistent host file edits.",
+      "Inside python_sandbox, remember key Monty 1.7 quirks: use Base.method(self, ...) instead of super(), locals() instead of globals()/dir(), dict.pop() instead of del, and no yield/@property/bytearray.",
       ...(bridgeEnabled
         ? [
             "Inside python_sandbox, bridge read-only pi tools (read/grep/find/ls) are callable with 'await' (including concurrently via 'await asyncio.gather(...)') — use python_sandbox loops to aggregate results across many files; intermediate output never enters context, only what the code prints.",
