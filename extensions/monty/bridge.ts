@@ -34,6 +34,24 @@ export function parseMountMode(value?: string): WorkspaceMountMode | null {
   return null;
 }
 
+/** Безопасное извлечение сообщения из unknown-ошибки. */
+export function getErrorMessage(err: unknown): string {
+  if (err instanceof Error && err.message) return err.message;
+  if (
+    typeof err === "object" &&
+    err !== null &&
+    "message" in err &&
+    typeof (err as { message?: unknown }).message === "string"
+  ) {
+    return (err as { message: string }).message;
+  }
+  try {
+    return String(err);
+  } catch {
+    return "<unserializable error>";
+  }
+}
+
 /**
  * Сопоставляет JS/Node-ошибку host-тула с именем встроенного Python-исключения,
  * чтобы песочница могла ловить её через `except FileNotFoundError:` и т.д.
@@ -41,7 +59,7 @@ export function parseMountMode(value?: string): WorkspaceMountMode | null {
 export function mapHostErrorToPythonName(err: unknown): string | undefined {
   const e = err as { code?: unknown; name?: unknown; message?: unknown } | null;
   const code = typeof e?.code === "string" ? e.code.toUpperCase() : "";
-  const msg = typeof e?.message === "string" ? e.message : String(err ?? "");
+  const msg = getErrorMessage(err ?? "");
 
   if (code === "ENOENT" || /\bENOENT\b|no such file|not found/i.test(msg)) {
     return "FileNotFoundError";
@@ -181,6 +199,7 @@ export function wrapPiTool(
 ): (...args: unknown[]) => Promise<string> {
   const positional = Object.keys(tool.parameters.properties ?? {});
   const allowedKeys = new Set(positional);
+  const requiredKeys = new Set(tool.parameters.required ?? []);
   const limiter = options.limiter ?? createBridgeLimiter();
 
   return async (...args: unknown[]): Promise<string> => {
@@ -224,6 +243,10 @@ export function wrapPiTool(
         err.name = "TypeError";
         throw err;
       }
+      // В Python `None` для необязательных аргументов (e.g. `limit=None`) — это «не задано»
+      if ((v === null || v === undefined) && !requiredKeys.has(k)) {
+        continue;
+      }
       input[k] = v;
     }
 
@@ -256,7 +279,7 @@ export function wrapPiTool(
           options.signal,
         );
       } catch (e) {
-        const raw = (e as Error)?.message || String(e);
+        const raw = getErrorMessage(e);
         const wrapped = new Error(`${tool.name}() failed: ${raw}`);
         const pyName = mapHostErrorToPythonName(e);
         if (pyName) wrapped.name = pyName;

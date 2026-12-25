@@ -91,6 +91,15 @@ export class MontySessionManager {
     return this.montyPoolPromise;
   }
 
+  private killProcessSafely(pid: number | undefined): void {
+    if (!pid) return;
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // Процесс уже мог завершиться
+    }
+  }
+
   /** Мягкое закрытие сессии для здоровых воркеров (возврат в пул за ~3-5мс). */
   private async closeSessionGracefully(
     session: MontySession | null,
@@ -99,13 +108,7 @@ export class MontySessionManager {
     try {
       await session.close();
     } catch {
-      try {
-        if (session.workerPid) {
-          process.kill(session.workerPid, "SIGKILL");
-        }
-      } catch {
-        // Процесс уже мог завершиться
-      }
+      this.killProcessSafely(session.workerPid);
     }
   }
 
@@ -114,13 +117,7 @@ export class MontySessionManager {
     workerPid: number | undefined,
     session: MontySession,
   ): void {
-    if (workerPid) {
-      try {
-        process.kill(workerPid, "SIGKILL");
-      } catch {
-        // Процесс уже мог завершиться
-      }
-    }
+    this.killProcessSafely(workerPid);
     session.close().catch(() => {});
   }
 

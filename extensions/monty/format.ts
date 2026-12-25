@@ -6,7 +6,37 @@ const MAX_BYTES_PREVIEW = 4096;
 
 interface FormatBudget {
   remaining: number;
-  truncated: boolean;
+}
+
+interface MontyTuple extends Array<unknown> {
+  __tuple__?: boolean;
+}
+
+interface MontyObjectLike {
+  __monty_type__?: unknown;
+  real?: number;
+  imag?: number;
+  value?: unknown;
+  year?: number;
+  month?: number;
+  day?: number;
+  hour?: number;
+  minute?: number;
+  second?: number;
+  microsecond?: number;
+  offsetSeconds?: number;
+  timezoneName?: string;
+  days?: number;
+  seconds?: number;
+  microseconds?: number;
+  name?: string;
+  excType?: string;
+  message?: string;
+  classType?: { name?: string };
+  path?: string;
+  mode?: string;
+  isDataclass?: boolean;
+  attributes?: Record<string, unknown>;
 }
 
 /** CPython-repr-подобный хвост часов: H, M[, S[, us]] — до последнего ненулевого. */
@@ -34,7 +64,6 @@ function fmtTzInfo(offsetSeconds?: number, name?: string): string {
 
 function consume(str: string, budget: FormatBudget): string {
   if (budget.remaining <= 0) {
-    budget.truncated = true;
     return "";
   }
   if (str.length <= budget.remaining) {
@@ -43,8 +72,22 @@ function consume(str: string, budget: FormatBudget): string {
   }
   const slice = str.slice(0, budget.remaining);
   budget.remaining = 0;
-  budget.truncated = true;
   return `${slice}…`;
+}
+
+function safeStringifyFallback(val: unknown, budget: FormatBudget): string {
+  try {
+    const json = JSON.stringify(val);
+    if (json !== undefined) return consume(json, budget);
+  } catch {
+    // Fallback below (e.g., BigInt or circular property)
+  }
+  try {
+    return consume(String(val), budget);
+  } catch {
+    // Null-prototype objects (Object.create(null)) throw on String(val)
+    return consume("<object>", budget);
+  }
 }
 
 function formatValue(
@@ -54,7 +97,6 @@ function formatValue(
   budget: FormatBudget,
 ): string {
   if (budget.remaining <= 0) {
-    budget.truncated = true;
     return "…";
   }
   if (val === undefined || val === null) {
@@ -81,14 +123,16 @@ function formatValue(
   }
 
   if (typeof val === "object") {
-    const obj = val as any;
+    const obj = val as MontyObjectLike;
 
     if (depth >= MAX_FORMAT_DEPTH) {
       return consume(Array.isArray(val) ? "[...]" : "{...}", budget);
     }
     if (seen.has(obj)) {
       if (Array.isArray(val)) {
-        return consume((val as any).__tuple__ === true ? "(...)" : "[...]", budget);
+        const tupleLabel =
+          (val as MontyTuple).__tuple__ === true ? "(...)" : "[...]";
+        return consume(tupleLabel, budget);
       }
       if (val instanceof Set) return consume("set(...)", budget);
       return consume("{...}", budget);
@@ -102,7 +146,6 @@ function formatValue(
       for (const entry of val) {
         if (budget.remaining <= 0) {
           items.push("…");
-          budget.truncated = true;
           break;
         }
         if (items.length > 0) budget.remaining -= 2; // ", "
@@ -119,7 +162,6 @@ function formatValue(
       for (const [k, v] of val) {
         if (budget.remaining <= 0) {
           items.push("…");
-          budget.truncated = true;
           break;
         }
         if (items.length > 0) budget.remaining -= 2; // ", "
@@ -133,14 +175,13 @@ function formatValue(
     }
 
     if (Array.isArray(val)) {
-      const isTuple = (val as any).__tuple__ === true;
+      const isTuple = (val as MontyTuple).__tuple__ === true;
       seen.add(obj);
       budget.remaining -= 2; // [] or ()
       const items: string[] = [];
       for (const entry of val) {
         if (budget.remaining <= 0) {
           items.push("…");
-          budget.truncated = true;
           break;
         }
         if (items.length > 0) budget.remaining -= 2; // ", "
@@ -177,13 +218,13 @@ function formatValue(
       case "DateTime":
         return consume(
           `datetime.datetime(${obj.year}, ${obj.month}, ${obj.day}, ` +
-            `${fmtClockTail(obj.hour, obj.minute, obj.second, obj.microsecond)}` +
+            `${fmtClockTail(obj.hour ?? 0, obj.minute ?? 0, obj.second, obj.microsecond)}` +
             `${fmtTzInfo(obj.offsetSeconds, obj.timezoneName)})`,
           budget,
         );
       case "Time":
         return consume(
-          `datetime.time(${fmtClockTail(obj.hour, obj.minute, obj.second, obj.microsecond)}` +
+          `datetime.time(${fmtClockTail(obj.hour ?? 0, obj.minute ?? 0, obj.second, obj.microsecond)}` +
             `${fmtTzInfo(obj.offsetSeconds, obj.timezoneName)})`,
           budget,
         );
@@ -248,11 +289,7 @@ function formatValue(
       seen.delete(obj);
       return `<${obj.name}${attrs ? " " + attrs : ""}>`;
     }
-    try {
-      return consume(JSON.stringify(val), budget);
-    } catch {
-      return consume(String(val), budget);
-    }
+    return safeStringifyFallback(val, budget);
   }
   return consume(String(val), budget);
 }
@@ -264,7 +301,7 @@ function formatValue(
  * - превью Uint8Array до 4 KB с экранированием кавычек.
  */
 export function formatResult(val: unknown): string {
-  const budget: FormatBudget = { remaining: MAX_FORMAT_CHARS, truncated: false };
+  const budget: FormatBudget = { remaining: MAX_FORMAT_CHARS };
   return formatValue(val, new WeakSet<object>(), 0, budget);
 }
 

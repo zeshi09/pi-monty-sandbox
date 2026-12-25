@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.3
+
+- Hardened `formatResult()` fallback for null-prototype objects containing non-JSON values (e.g., `BigInt`), preventing `TypeError` on `String(val)`.
+- Filtered Python `None` (`null`/`undefined`) for optional keyword arguments in `wrapPiTool` so calls like `await read("README.md", limit=None)` omit the optional field instead of passing `null`.
+- Code quality cleanup from OpenCodeReview audit: removed all `any` casts in `extensions/`, eliminated nested ternaries, removed unused `FormatBudget.truncated`, and deduplicated error message extraction and worker `SIGKILL` helper.
+
 ## 0.5.2
 
 - Fixed keyword argument handling for bridged host tools (`read`/`grep`/`find`/`ls`) with `@pydantic/monty@^1.7.0`, which passes `kwargs` as null-prototype objects (`Object.create(null)`) instead of `Object.prototype` objects ([#1](https://github.com/zeshi09/pi-monty-sandbox/pull/1) by @cuamckuu).

@@ -29,6 +29,7 @@ import {
   createBridgeTools,
   describeBridgeCall,
   envFlag,
+  getErrorMessage,
   mapHostErrorToPythonName,
   parseMountMode,
   wrapPiTool,
@@ -163,6 +164,26 @@ function buildActionableHint(
   return "";
 }
 
+function buildMountDocs(mountMode: WorkspaceMountMode | null): string {
+  if (mountMode === "overlay") {
+    return "\nWORKSPACE MOUNT (OVERLAY): Project workspace is mounted at /workspace (default cwd) in in-memory overlay mode — open(), pathlib.Path, os.listdir(), and local .py module imports work directly; writes stay in memory and never touch host files (cleared on session reset or terminal error). ";
+  }
+  if (mountMode === "read-only") {
+    return "\nWORKSPACE MOUNT (READ-ONLY): Project workspace is mounted read-only at /workspace (default cwd) — open(), pathlib.Path, os.listdir(), and local .py module imports work directly; writes raise PermissionError. ";
+  }
+  return "";
+}
+
+function extractInnerErrorMessage(err: unknown): string {
+  if (err instanceof MontyTypingError) {
+    return err.display();
+  }
+  if (err instanceof MontyError && err.exception?.message) {
+    return err.exception.message;
+  }
+  return getErrorMessage(err);
+}
+
 export default function montySandboxExtension(pi: ExtensionAPI) {
   const bridgeEnabled = envFlag("PI_MONTY_BRIDGE");
   const mountMode = parseMountMode(process.env.PI_MONTY_MOUNT_WORKSPACE);
@@ -182,9 +203,9 @@ export default function montySandboxExtension(pi: ExtensionAPI) {
       try {
         await manager.resetSession();
         ctx.ui.notify("Python Monty sandbox session reset.", "info");
-      } catch (err: any) {
+      } catch (err: unknown) {
         ctx.ui.notify(
-          `Failed to reset Python sandbox: ${err?.message || String(err)}`,
+          `Failed to reset Python sandbox: ${getErrorMessage(err)}`,
           "error",
         );
       }
@@ -214,9 +235,9 @@ export default function montySandboxExtension(pi: ExtensionAPI) {
           `Saved Python sandbox snapshot '${name}' (${formatSize(res.bytes)}).${overlayNote}`,
           "info",
         );
-      } catch (err: any) {
+      } catch (err: unknown) {
         ctx.ui.notify(
-          `Failed to save snapshot '${name}': ${err?.message || String(err)}`,
+          `Failed to save snapshot '${name}': ${getErrorMessage(err)}`,
           "error",
         );
       }
@@ -258,9 +279,9 @@ export default function montySandboxExtension(pi: ExtensionAPI) {
           `Restored Python sandbox snapshot '${name}'.${overlayNote}`,
           "info",
         );
-      } catch (err: any) {
+      } catch (err: unknown) {
         ctx.ui.notify(
-          `Failed to restore snapshot '${name}': ${err?.message || String(err)}`,
+          `Failed to restore snapshot '${name}': ${getErrorMessage(err)}`,
           "error",
         );
       }
@@ -275,12 +296,7 @@ export default function montySandboxExtension(pi: ExtensionAPI) {
       "only what you print() returns to the model. Single direct grep/read calls outside the sandbox are still preferable for one-off lookups. "
     : "";
 
-  const mountDocs =
-    mountMode === "overlay"
-      ? "\nWORKSPACE MOUNT (OVERLAY): Project workspace is mounted at /workspace (default cwd) in in-memory overlay mode — open(), pathlib.Path, os.listdir(), and local .py module imports work directly; writes stay in memory and never touch host files (cleared on session reset or terminal error). "
-      : mountMode === "read-only"
-        ? "\nWORKSPACE MOUNT (READ-ONLY): Project workspace is mounted read-only at /workspace (default cwd) — open(), pathlib.Path, os.listdir(), and local .py module imports work directly; writes raise PermissionError. "
-        : "";
+  const mountDocs = buildMountDocs(mountMode);
 
   pi.registerTool({
     name: "python_sandbox",
@@ -370,9 +386,9 @@ export default function montySandboxExtension(pi: ExtensionAPI) {
 
       try {
         session = await manager.getOrCreateSession(params.reset_session);
-      } catch (err: any) {
+      } catch (err: unknown) {
         throw new Error(
-          `Failed to initialize Monty sandbox: ${err?.message || String(err)}`,
+          `Failed to initialize Monty sandbox: ${getErrorMessage(err)}`,
         );
       }
 
@@ -537,7 +553,7 @@ export default function montySandboxExtension(pi: ExtensionAPI) {
             ...(bridgeEnabled ? { bridgeCalls, bridgeOutputBytes } : {}),
           },
         };
-      } catch (err: any) {
+      } catch (err: unknown) {
         // Подавляем возможный поздний reject от executionPromise после таймаута/отмены
         executionPromise?.catch(() => {});
 
@@ -566,15 +582,10 @@ export default function montySandboxExtension(pi: ExtensionAPI) {
         } else if (err instanceof MontyError) {
           errorMessage = `Python Error:\n${err.display("type-msg")}`;
         } else {
-          errorMessage = `Sandbox Execution Error: ${err?.message || String(err)}`;
+          errorMessage = `Sandbox Execution Error: ${getErrorMessage(err)}`;
         }
 
-        const innerMsg =
-          err instanceof MontyTypingError
-            ? err.display()
-            : (err instanceof MontyError ? err.exception?.message : "") ||
-              err?.message ||
-              "";
+        const innerMsg = extractInnerErrorMessage(err);
         const errTypeName =
           (err instanceof MontyError ? err.exception?.typeName : "") || "";
 

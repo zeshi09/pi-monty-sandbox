@@ -87,6 +87,10 @@ async function runTests() {
   const bigBytesOut = formatResult(bigBytes);
   if (!bigBytesOut.includes("<10000 bytes>"))
     throw new Error(`big bytes preview cap failed: ${bigBytesOut.slice(0, 80)}`);
+  // Null-prototype object with BigInt (JSON.stringify throws AND String(val) throws)
+  const nullProtoBigInt = Object.assign(Object.create(null), { big: 1n });
+  if (formatResult(nullProtoBigInt) !== "<object>")
+    throw new Error(`null-proto BigInt fallback failed: ${formatResult(nullProtoBigInt)}`);
   // Monty 1.1.0 type markers
   const marker = (t: string, extra: Record<string, unknown> = {}) => ({
     __monty_type__: t,
@@ -1059,6 +1063,15 @@ async function runTests() {
   const r2b = await w("a.txt", nullProtoKwargs);
   if (!r2b.includes("OK:a.txt:-:9"))
     throw new Error(`wrapPiTool null-proto kwargs failed: ${r2b}`);
+
+  // Python None (`null`) for optional kwargs is omitted instead of passing null
+  const nullOptKwargs: Record<string, unknown> = Object.assign(
+    Object.create(null),
+    { offset: null, limit: 5 },
+  );
+  const r2c = await w("a.txt", nullOptKwargs);
+  if (!r2c.includes("OK:a.txt:-:5"))
+    throw new Error(`wrapPiTool optional null kwarg filtering failed: ${r2c}`);
   console.log("✓ wrapPiTool passed.");
 
   console.log(
